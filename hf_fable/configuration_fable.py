@@ -25,6 +25,10 @@ class FableConfig(PretrainedConfig):
         num_attention_heads: int = 4,
         intermediate_size: int = 768,
         dropout: float = 0.0,
+        norm_type: str = "layernorm",   # "layernorm" | "rmsnorm"
+        ffn_type: str = "gelu",         # "gelu" | "swiglu"
+        pos_type: str = "learned",      # "learned" | "rope"
+        rope_theta: float = 10000.0,
         pad_token_id: int = 256,   # <|pad|>
         bos_token_id: int = 258,   # <|doc|> doubles as BOS (document separator)
         eos_token_id: int = 257,   # <|eos|>
@@ -38,6 +42,10 @@ class FableConfig(PretrainedConfig):
         self.num_attention_heads = num_attention_heads
         self.intermediate_size = intermediate_size
         self.dropout = dropout
+        self.norm_type = norm_type
+        self.ffn_type = ffn_type
+        self.pos_type = pos_type
+        self.rope_theta = rope_theta
         # token embeddings are tied into the LM head (FableLM: head.weight = tok_emb.weight)
         self.tie_word_embeddings = True
         super().__init__(

@@ -1,4 +1,4 @@
-.PHONY: setup test test-full train chat eval convert lint bench clean
+.PHONY: setup test test-full train chat eval convert lint bench serve clean
 
 # install editable with dev + HF deps (torch CPU wheel)
 setup:
@@ -33,6 +33,9 @@ lint:
 
 bench:
 	python scripts/bench_generation.py
+
+serve:
+	python -m fable_lm.serve
 
 clean:
 	rm -rf .pytest_cache .ruff_cache build dist *.egg-info

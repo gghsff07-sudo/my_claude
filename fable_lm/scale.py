@@ -171,7 +171,18 @@ def train_rung(rung: Rung, steps: int, batch: int, tok, save_ckpt: bool = False)
     assert model.num_params() == rung.params, "param_count() disagrees with instantiation"
 
     loader = train_loader
-    opt = torch.optim.AdamW(model.parameters(), lr=3e-4, weight_decay=0.1)
+    # match train.py's recipe: weight decay on matrices only, not on norms/biases
+    # (applying 0.1 decay to LayerNorm weights was a small but real mismatch)
+    decay, no_decay = [], []
+    for p in model.parameters():
+        if not p.requires_grad:
+            continue
+        (no_decay if p.ndim <= 1 else decay).append(p)
+    opt = torch.optim.AdamW(
+        [{"params": decay, "weight_decay": 0.1},
+         {"params": no_decay, "weight_decay": 0.0}],
+        lr=3e-4, betas=(0.9, 0.95),
+    )
 
     model.train()
     losses, t0, tokens = [], time.perf_counter(), 0

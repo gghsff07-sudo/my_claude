@@ -34,6 +34,11 @@ from hf_fable import FableConfig, FableLMHeadModel  # noqa: E402
 
 
 def build_config(ck_cfg: dict) -> FableConfig:
+    if not ck_cfg.get("tie_embeddings", True):
+        raise SystemExit(
+            "HF export supports tied embeddings only "
+            "(tie_embeddings=False checkpoints need a separate output head)"
+        )
     return FableConfig(
         vocab_size=ck_cfg["vocab_size"],
         max_position_embeddings=ck_cfg["context_len"],
@@ -42,6 +47,10 @@ def build_config(ck_cfg: dict) -> FableConfig:
         num_attention_heads=ck_cfg["n_heads"],
         intermediate_size=ck_cfg["d_ff"],
         dropout=ck_cfg.get("dropout", 0.0),
+        norm_type=ck_cfg.get("norm_type", "layernorm"),
+        ffn_type=ck_cfg.get("ffn_type", "gelu"),
+        pos_type=ck_cfg.get("pos_type", "learned"),
+        rope_theta=ck_cfg.get("rope_theta", 10000.0),
         # auto_map -> works on the Hub with trust_remote_code=True
         auto_map={
             "AutoConfig": "configuration_fable.FableConfig",
@@ -51,7 +60,7 @@ def build_config(ck_cfg: dict) -> FableConfig:
 
 
 def convert(checkpoint: Path, out_dir: Path, fp16: bool, tokenizer_dir: Path | None) -> None:
-    ck = torch.load(checkpoint, map_location="cpu", weights_only=False)
+    ck = torch.load(checkpoint, map_location="cpu", weights_only=True)
     cfg_d = ck["cfg"]
     print(f"checkpoint: {checkpoint} (step {ck.get('step')}, best_val {ck.get('best_val'):.4f})")
     print(f"cfg: {cfg_d}")
@@ -106,7 +115,7 @@ def convert(checkpoint: Path, out_dir: Path, fp16: bool, tokenizer_dir: Path | N
 @torch.no_grad()
 def verify_parity(checkpoint: Path, out_dir: Path, n_samples: int = 4) -> float:
     """Original FableLM vs AutoModelForCausalLM.from_pretrained(hf_model)."""
-    ck = torch.load(checkpoint, map_location="cpu", weights_only=False)
+    ck = torch.load(checkpoint, map_location="cpu", weights_only=True)
     orig = FableLM(ModelConfig(**ck["cfg"]))
     orig.load_state_dict(ck["model"])
     orig.eval()

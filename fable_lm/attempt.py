@@ -138,9 +138,18 @@ def main() -> int:
     # ---------------- parent ----------------
     print("attempt: constructing the full 30B parameter volume in a child process")
     t0 = time.perf_counter()
-    proc = subprocess.run(
-        [sys.executable, "-u", str(Path(__file__).resolve()), "--child"],
-        capture_output=True, text=True, timeout=CHILD_TIMEOUT_S)
+    child_args = [sys.executable, "-u", str(Path(__file__).resolve()), "--child"]
+    timed_out = False
+    try:
+        proc = subprocess.run(child_args, capture_output=True, text=True,
+                              timeout=CHILD_TIMEOUT_S)
+    except subprocess.TimeoutExpired as e:
+        # the child is killed on timeout; record it like any other death
+        timed_out = True
+        proc = subprocess.CompletedProcess(
+            child_args, returncode=-9,
+            stdout=e.stdout or "", stderr=e.stderr or "",
+        )
     elapsed = time.perf_counter() - t0
     records = parse_child_progress(proc.stdout)
 
@@ -149,7 +158,9 @@ def main() -> int:
     params_built = last["params_built"] if last else 0
     total = LADDER["30b"].param_count()
 
-    if proc.returncode < 0:  # killed by signal
+    if timed_out:
+        outcome = f"timed out after {CHILD_TIMEOUT_S}s (child killed)"
+    elif proc.returncode < 0:  # killed by signal
         outcome = f"SIGKILLed by the OOM killer (signal {-proc.returncode})"
     elif proc.returncode == 0:
         outcome = "constructed fully (unexpected on this machine)"

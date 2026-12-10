@@ -38,6 +38,33 @@ _nn_init_normal = torch.nn.init.normal_
 _nn_init_zeros = torch.nn.init.zeros_
 
 
+class RMSNorm(nn.Module):
+    """Root-mean-square norm (no mean subtraction, no bias), as in fable_lm."""
+
+    def __init__(self, dim: int, eps: float = 1e-5):
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(dim))
+
+    def forward(self, x):
+        dtype = x.dtype
+        x = x.float()
+        x = x * torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        return self.weight * x.to(dtype)
+
+
+def _norm(cfg: FableConfig) -> nn.Module:
+    if cfg.norm_type == "layernorm":
+        return nn.LayerNorm(cfg.hidden_size)
+    return RMSNorm(cfg.hidden_size)
+
+
+def _ffn(cfg: FableConfig) -> nn.Module:
+    if cfg.ffn_type == "swiglu":
+        return SwiGLU(cfg)
+    return FeedForward(cfg)
+
+
 class CausalSelfAttention(nn.Module):
     """Fused-QKV multi-head self-attention, bias-free, with KV-cache support."""
 
@@ -48,14 +75,39 @@ class CausalSelfAttention(nn.Module):
         self.d_head = cfg.hidden_size // cfg.num_attention_heads
         self.qkv = nn.Linear(cfg.hidden_size, 3 * cfg.hidden_size, bias=False)
         self.proj = nn.Linear(cfg.hidden_size, cfg.hidden_size, bias=False)
+        self.use_rope = cfg.pos_type == "rope"
+        self.rope_theta = cfg.rope_theta
 
-    def forward(self, x, attn_mask_4d, past_key_values=None, layer_idx=0, use_cache=True):
+    def _apply_rope(self, q, k, positions):
+        dh = self.d_head
+        assert dh % 2 == 0, "RoPE requires an even head dimension"
+        inv_freq = 1.0 / (
+            self.rope_theta
+            ** (torch.arange(0, dh, 2, device=q.device, dtype=torch.float32) / dh)
+        )
+        freqs = torch.outer(positions.to(torch.float32), inv_freq)  # (T, dh/2)
+        cos = freqs.cos().to(q.dtype)[None, None, :, :]
+        sin = freqs.sin().to(q.dtype)[None, None, :, :]
+
+        def rotate(x):
+            x1, x2 = x.chunk(2, dim=-1)
+            return torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin], dim=-1)
+
+        return rotate(q), rotate(k)
+
+    def forward(self, x, attn_mask_4d, past_key_values=None, layer_idx=0, use_cache=True,
+                positions=None):
         B, T, C = x.shape
         qkv = self.qkv(x)  # (B, T, 3C)
         q, k, v = qkv.split(C, dim=2)
         q = q.view(B, T, self.n_heads, self.d_head).transpose(1, 2)  # (B, nh, T, dh)
         k = k.view(B, T, self.n_heads, self.d_head).transpose(1, 2)
         v = v.view(B, T, self.n_heads, self.d_head).transpose(1, 2)
+
+        if self.use_rope:
+            if positions is None:
+                positions = torch.arange(T, device=x.device)
+            q, k = self._apply_rope(q, k, positions)
 
         if past_key_values is not None:
             k, v = past_key_values.update(k, v, layer_idx)
@@ -79,18 +131,33 @@ class FeedForward(nn.Module):
         return self.proj(F.gelu(self.fc(x)))
 
 
+class SwiGLU(nn.Module):
+    """Gated FFN: down(silu(gate(x)) * up(x)), bias-free, as in fable_lm."""
+
+    def __init__(self, cfg: FableConfig):
+        super().__init__()
+        self.gate = nn.Linear(cfg.hidden_size, cfg.intermediate_size, bias=False)
+        self.up = nn.Linear(cfg.hidden_size, cfg.intermediate_size, bias=False)
+        self.down = nn.Linear(cfg.intermediate_size, cfg.hidden_size, bias=False)
+
+    def forward(self, x):
+        return self.down(F.silu(self.gate(x)) * self.up(x))
+
+
 class Block(nn.Module):
     """Pre-LN block: x + attn(ln1(x)), then x + ff(ln2(x)) — as in fable_lm."""
 
     def __init__(self, cfg: FableConfig):
         super().__init__()
-        self.ln1 = nn.LayerNorm(cfg.hidden_size)
+        self.ln1 = _norm(cfg)
         self.attn = CausalSelfAttention(cfg)
-        self.ln2 = nn.LayerNorm(cfg.hidden_size)
-        self.ff = FeedForward(cfg)
+        self.ln2 = _norm(cfg)
+        self.ff = _ffn(cfg)
 
-    def forward(self, x, attn_mask_4d, past_key_values=None, layer_idx=0, use_cache=True):
-        x = x + self.attn(self.ln1(x), attn_mask_4d, past_key_values, layer_idx, use_cache)
+    def forward(self, x, attn_mask_4d, past_key_values=None, layer_idx=0, use_cache=True,
+                positions=None):
+        x = x + self.attn(self.ln1(x), attn_mask_4d, past_key_values, layer_idx, use_cache,
+                          positions)
         x = x + self.ff(self.ln2(x))
         return x
 
@@ -119,9 +186,12 @@ class FableLMHeadModel(FablePreTrainedModel, GenerationMixin):
     def __init__(self, config: FableConfig):
         super().__init__(config)
         self.tok_emb = nn.Embedding(config.vocab_size, config.hidden_size)
-        self.pos_emb = nn.Embedding(config.max_position_embeddings, config.hidden_size)
+        self.pos_emb = (
+            nn.Embedding(config.max_position_embeddings, config.hidden_size)
+            if config.pos_type == "learned" else None
+        )
         self.blocks = nn.ModuleList([Block(config) for _ in range(config.num_hidden_layers)])
-        self.ln_f = nn.LayerNorm(config.hidden_size)
+        self.ln_f = _norm(config)
         # tied output head: logits = ln_f(x) @ tok_emb.weight.T
         self.head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
         # Tie BEFORE post_init, exactly like fable_lm.FableLM ties before its
@@ -210,7 +280,9 @@ class FableLMHeadModel(FablePreTrainedModel, GenerationMixin):
 
         if position_ids is None:
             position_ids = torch.arange(past_len, past_len + T, device=x.device)
-        x = x + self.pos_emb(position_ids)  # (B, T, C); pos_emb(ids) broadcasts from (T, C)
+        if self.pos_emb is not None:
+            pos_ids = position_ids if position_ids.ndim == 1 else position_ids[0]
+            x = x + self.pos_emb(pos_ids)  # (B, T, C); pos_emb(ids) broadcasts from (T, C)
 
         attn_mask_4d = self._make_attention_mask(
             B, T, T + past_len, past_len, attention_mask, x.device
@@ -219,8 +291,9 @@ class FableLMHeadModel(FablePreTrainedModel, GenerationMixin):
         if use_cache and past_key_values is None:
             past_key_values = DynamicCache()
 
+        rope_positions = position_ids if position_ids.ndim == 1 else position_ids[0]
         for i, blk in enumerate(self.blocks):
-            x = blk(x, attn_mask_4d, past_key_values, i, use_cache)
+            x = blk(x, attn_mask_4d, past_key_values, i, use_cache, rope_positions)
         x = self.ln_f(x)
         logits = self.head(x)
 
@@ -245,7 +318,7 @@ class FableLMHeadModel(FablePreTrainedModel, GenerationMixin):
     def num_params(self, non_embedding: bool = False) -> int:
         """fable_lm-compatible param count (tied head counted once)."""
         n = sum(p.numel() for p in self.parameters())
-        if non_embedding:
+        if non_embedding and self.pos_emb is not None:
             n -= self.pos_emb.weight.numel()
         return n
 

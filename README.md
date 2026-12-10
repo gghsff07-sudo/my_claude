@@ -6,6 +6,12 @@ observable design and behavior of "Claude Fable 5.2", scaled down to run on
 faithful, well-documented miniature.** See `research/system-card.md` for the
 model's honest capability summary.
 
+**v0.5.0** adds opt-in modern architecture switches (RMSNorm, SwiGLU, RoPE,
+untied output head, working dropout), training controls (gradient accumulation,
+bf16 autocast, device/thread flags), min-p and stop-string sampling, and a
+dependency-free OpenAI-compatible local server. Every default is unchanged, so
+the shipped 3.3M checkpoint still loads and behaves identically.
+
 ## What's here
 
 | Piece | Where |
@@ -14,14 +20,15 @@ model's honest capability summary.
 | Behavior study (what to imitate, ranked by fidelity) | `STUDY.md` |
 | Design (architecture, trait→implementation map, assumptions) | `DESIGN.md` |
 | Byte-level BPE tokenizer (from scratch) | `fable_lm/tokenizer.py` |
-| Decoder-only transformer (from scratch, configurable) | `fable_lm/model.py` |
+| Decoder-only transformer (from scratch, configurable; RMSNorm/SwiGLU/RoPE/untied head optional) | `fable_lm/model.py` |
 | Corpus builder + dataset | `fable_lm/data.py` |
 | Training loop (warmup+cosine LR, clipping, checkpoints, CSV logs, early stop) | `fable_lm/train.py` |
-| Chat CLI (temperature, top-p, system prompt) | `fable_lm/chat.py` |
+| Chat CLI (temperature, top-p, top-k, min-p, stop strings, system prompt) | `fable_lm/chat.py` |
+| OpenAI-compatible local server (chat + completions, SSE streaming) | `fable_lm/serve.py` |
 | Evaluation (loss, perplexity, samples) | `fable_lm/eval.py` → `EVAL.md` |
 | Synthetic Fable-style dialogues (training data) | `data/dialogues/` |
 | Shipped checkpoint (fp16, ~7.6 MB) | `models/fable-mini-final.pt` |
-| Tests (91: tokenizer, model, data, training, generation, KV cache, chat commands, demo utils, HF compat, scale ladder) | `tests/` |
+| Tests (147: tokenizer, model, modern architecture, data, training, generation, KV cache, chat commands, server, demo utils, HF compat, scale ladder) | `tests/` |
 | HF wrapper (config, modeling — self-contained remote code) | `hf_fable/` |
 | HF conversion scripts (weights, tokenizer, upload, Space) | `scripts/` |
 | HF-format model folder (Hub artifact) | `hf_model/` (weights gitignored) |
@@ -35,12 +42,13 @@ model's honest capability summary.
 ```bash
 python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
 python -m pip install -e ".[hf,dev]"   # or: make setup
-python -m pytest tests/ -q             # 91 tests (53 original + 38 across v0.2.0-v0.4.0)
+python -m pytest tests/ -q             # 147 tests
 ```
 
 Installing is optional (everything also runs as `python -m fable_lm.*` from the
 repo root) but gives the `fable-train` / `fable-chat` / `fable-eval` /
-`fable-bench` commands.
+`fable-bench` / `fable-scale` / `fable-attempt` / `fable-serve` commands.
+Dev tooling alone: `python -m pip install -r requirements-dev.txt`.
 
 Python 3.12, PyTorch 2.15.0+cpu. The HF side additionally needs
 `transformers==5.23.0`, `safetensors`, `tokenizers` (see `requirements.txt`).
@@ -60,6 +68,17 @@ python -m fable_lm.chat
 
 # single shot (top-k available on the CLI too)
 python -m fable_lm.chat --prompt "hello" --temperature 0.3 --top-k 40
+
+# OpenAI-compatible local server (stdlib only, no extra dependencies)
+python -m fable_lm.serve --port 8000
+curl -s localhost:8000/v1/models
+curl -s -X POST localhost:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"hi"}],"max_tokens":32}'
+
+# train with the modern architecture switches (any subset; defaults are classic)
+python -m fable_lm.train --steps 600 --run-name rmsnorm-swiglu-rope \
+    --norm-type rmsnorm --ffn-type swiglu --pos-type rope --accum 4 --amp
 
 # evaluate (any checkpoint)
 python -m fable_lm.eval --checkpoint models/fable-mini-final.pt
@@ -197,6 +216,13 @@ positions, GELU feed-forward, tied input/output embeddings.
 
 Shipped config: vocab 2048 (byte-level BPE, 1789 merges), context 512,
 4 layers, d_model 256, 4 heads, d_ff 768 — **3,285,504 parameters**.
+
+`ModelConfig` also accepts opt-in modern switches — `norm_type="rmsnorm"`,
+`ffn_type="swiglu"`, `pos_type="rope"`, `tie_embeddings=False`, `dropout>0` —
+and `param_count()` stays exact for every combination (tested against real
+instantiation). The defaults reproduce the shipped architecture exactly, so old
+checkpoints load unchanged; `fable_lm.train` exposes them as `--norm-type`,
+`--ffn-type`, `--pos-type` and `--no-tie-embeddings`.
 
 Trained with AdamW (lr 3e-4, wd 0.1 on matrices), 100-step linear warmup,
 cosine decay to 10%, gradient-norm clip 1.0, batch 8×512 tokens.

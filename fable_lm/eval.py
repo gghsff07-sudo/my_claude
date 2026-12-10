@@ -58,14 +58,15 @@ def eval_loss(model, tok, device) -> dict:
             continue
         loader = DataLoader(TokenWindowDataset(windows), batch_size=8)
         model.eval()
-        total, n = 0.0, 0
+        total_loss, total_tokens = 0.0, 0
         with torch.no_grad():
             for x, y in loader:
                 _, loss = model(x.to(device), y.to(device))
-                total += loss.item()
-                n += 1
-        results[name] = {"loss": total / max(1, n),
-                         "ppl": math.exp(min(20.0, total / max(1, n)))}
+                n = int((y != -100).sum())
+                total_loss += loss.item() * n
+                total_tokens += n
+        mean = total_loss / max(1, total_tokens)
+        results[name] = {"loss": mean, "ppl": math.exp(min(20.0, mean))}
     return results
 
 

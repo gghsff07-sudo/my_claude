@@ -69,3 +69,18 @@ token's permissions were later updated on GitHub's side; pushes now work.
       train at batch 2 was OOM-killed (marginal), re-run at batch 1
 - [x] 10 new tests (101 total); shipped model unchanged
 
+
+## v0.5.0 (2026-12-11) — audit-driven modernization
+
+- [x] Full audit: 14 findings (dropout no-op, missing config
+      validation, hardcoded threads/device, batch-mean val loss, scale optimizer
+      mismatch, /save absolute paths, REPL range checks, weights_only hardening,
+      attempt timeout, stale docs, dev deps, HF export of new options) — AUDIT.md
+- [x] Model: opt-in RMSNorm / SwiGLU / RoPE / untied head / working dropout;
+      param_count exact for every combination; defaults bit-identical to v0.4.1
+- [x] Training: --accum, --amp, --threads, --device, --min-lr-ratio, architecture
+      flags, per-run config.json, resume rebuilds the checkpoint architecture
+- [x] Sampling: min_p + stop strings in generate/reply/CLI
+- [x] fable_lm/serve.py + fable-serve: OpenAI-compatible HTTP server with SSE
+- [x] HF wrapper: same modern switches, parity-tested; untied export guarded
+- [x] 46 new tests (147 total), ruff clean; shipped checkpoint + HF parity 0.0

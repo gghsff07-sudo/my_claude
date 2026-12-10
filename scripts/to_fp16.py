@@ -16,7 +16,7 @@ REPO = Path(__file__).resolve().parents[1]
 src = Path(sys.argv[1]) if len(sys.argv) > 1 else REPO / "checkpoints" / "best.pt"
 dst = Path(sys.argv[2]) if len(sys.argv) > 2 else REPO / "models" / "fable-mini-final.pt"
 
-ck = torch.load(src, map_location="cpu")
+ck = torch.load(src, map_location="cpu", weights_only=True)
 ck.pop("opt", None)  # training-only; the shipped model must stay compact
 ck["model"] = {k: v.to(torch.float16) for k, v in ck["model"].items()}
 dst.parent.mkdir(parents=True, exist_ok=True)

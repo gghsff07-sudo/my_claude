@@ -1,5 +1,64 @@
 # Changelog
 
+## v0.5.0 — modern architecture, training controls, OpenAI-compatible server
+
+A backward-compatible upgrade: every default still reproduces the shipped
+3.3M checkpoint exactly (param count, weights and logits are unchanged and
+tested), while the same code can now build and train modern variants and serve
+the model over HTTP. Full findings and verification: `AUDIT.md`.
+
+### Added
+
+- **Modern architecture switches in `ModelConfig`** — `norm_type="rmsnorm"`,
+  `ffn_type="swiglu"`, `pos_type="rope"` (+ `rope_theta`),
+  `tie_embeddings=False`, and working `dropout`. RMSNorm does fp32 math with a
+  weight only; SwiGLU is three bias-free matrices; RoPE rotates Q/K by absolute
+  position and stays exact through the KV cache; the untied head adds a full
+  vocab × d_model matrix. `param_count()` is exact for every combination and
+  checked against real instantiation.
+- **Training controls** — `--accum` gradient accumulation, `--amp` bf16
+  autocast, `--threads`, `--device auto|cpu|cuda|mps`, `--min-lr-ratio`, and
+  `--norm-type/--ffn-type/--pos-type/--no-tie-embeddings`. Runs write
+  `runs/<name>/config.json`; `--resume` rebuilds the checkpoint's architecture.
+- **`min_p` sampling and stop strings** — a relative probability floor in
+  `_sample_next`, and stop strings that end a reply early instead of always
+  running to `max_new`. Exposed as `--min-p`, `/minp`, `--stop` and `/stop`.
+- **`fable_lm/serve.py` + `fable-serve`** — a stdlib-only OpenAI-compatible
+  server: `GET /health`, `GET /v1/models`, `POST /v1/chat/completions` and
+  `POST /v1/completions`, both non-streaming and SSE. OpenAI-shaped ids,
+  choices, usage and errors; generation is serialized behind a lock while HTTP
+  stays multi-threaded.
+- **HF wrapper supports the modern switches** — `FableConfig` serializes
+  `norm_type`/`ffn_type`/`pos_type`/`rope_theta` and `modeling_fable.py`
+  implements the same modules, so modern checkpoints export with bit-identical
+  logits. Untied-head export is rejected with a clear message instead of
+  silently producing a wrong architecture.
+- `requirements-dev.txt`, `fable_lm/py.typed`, `make serve`.
+
+### Fixed
+
+- `dropout` was accepted but never applied; it is now active only when `p > 0`
+  (so `p=0` never consumes RNG and shipped weights stay bit-identical).
+- Validation loss (train and eval) averaged per-batch means; it is now weighted
+  by supervised tokens.
+- `fable-scale` applied weight decay to LayerNorm/bias parameters, unlike the
+  training recipe; both now use the same parameter groups.
+- `/save` crashed on absolute paths with missing parent directories.
+- REPL accepted out-of-range temperature/top-p/top-k; values are now validated.
+- `scripts/restore_checkpoint.py`, `convert_to_hf.py` and `to_fp16.py` used
+  `torch.load(weights_only=False)`; all now use `weights_only=True`.
+- `attempt.py` lost its record when the 30B child hit the timeout; timeouts are
+  now recorded as an outcome.
+- README test count was stale (91 vs the real 101).
+
+### Tests
+
+46 new tests (147 total): option-matrix param counts, RMSNorm/SwiGLU math,
+RoPE relative-position property and cached parity, untied head, dropout RNG
+behavior, old-cfg compatibility, HF modern parity (including greedy generate),
+min-p/stop behavior, server endpoints/SSE/error handling, and the new training
+helpers.
+
 ## v0.4.1 — "train it to 30B": the attempt, the squeeze, the measured wall
 
 The follow-up request was to actually train toward 30B. This release does

@@ -37,9 +37,11 @@ USAGE = {
     "temp": "/temp X      set temperature (e.g. 0.8)",
     "topp": "/topp X      set top-p (e.g. 0.9)",
     "topk": "/topk N      set top-k (e.g. 50, 0 disables)",
+    "minp": "/minp X      set min-p (e.g. 0.05, 0 disables)",
     "maxnew": "/maxnew N    set max new tokens per reply (e.g. 128)",
     "seed": "/seed N      set the sampling seed",
     "system": "/system TEXT set the system prompt",
+    "stop": "/stop TEXT   set a stop string (empty clears it)",
     "save": "/save FILE   save the conversation so far",
     "reset": "/reset      clear the conversation history",
     "quit": "/quit       leave the chat",
@@ -125,8 +127,14 @@ def _prompt_ids(model, tok, history, user_text, system, max_new):
     return torch.tensor([prompt], dtype=torch.long)
 
 
+def chat_prompt_ids(model, tok, history, user_text, system, max_new):
+    """Public wrapper around _prompt_ids for callers outside the REPL."""
+    return _prompt_ids(model, tok, history, user_text, system, max_new)
+
+
 def reply(model, tok, history, user_text, system, temperature, top_p, max_new,
-          top_k: int = 50):
+          top_k: int = 50, min_p: float = 0.0, stop: tuple[str, ...] = ("User:",)):
+    """Generate one assistant turn, stopping early on eos or any stop string."""
     idx = _prompt_ids(model, tok, history, user_text, system, max_new)
     new_ids: list[int] = []
     for nxt in generate_stream(
@@ -136,14 +144,17 @@ def reply(model, tok, history, user_text, system, temperature, top_p, max_new,
         temperature=temperature,
         top_p=top_p,
         top_k=top_k,
+        min_p=min_p,
         eos_ids=(SPECIAL_IDS["<|eos|>"],),
     ):
         new_ids.append(int(nxt[0, 0]))
-    return extract_assistant_text(tok, new_ids)
+        if stop and any(s and s in tok.decode(new_ids) for s in stop):
+            break
+    return extract_assistant_text(tok, new_ids, stop=stop)
 
 
 def reply_stream(model, tok, history, user_text, system, temperature, top_p, max_new,
-                 top_k: int = 50):
+                 top_k: int = 50, min_p: float = 0.0, stop: tuple[str, ...] = ("User:",)):
     """Generator yielding text deltas as tokens are sampled; the return value
     (StopIteration.value) is the final cleaned assistant text, as reply().
 
@@ -161,10 +172,13 @@ def reply_stream(model, tok, history, user_text, system, temperature, top_p, max
         temperature=temperature,
         top_p=top_p,
         top_k=top_k,
+        min_p=min_p,
         eos_ids=(SPECIAL_IDS["<|eos|>"],),
     ):
         new_ids.append(int(nxt[0, 0]))
-        text = extract_assistant_text(tok, new_ids)
+        text = extract_assistant_text(tok, new_ids, stop=stop)
+        if stop and any(s and s in tok.decode(new_ids) for s in stop):
+            break
         if not text.startswith(prev):
             # the previously shown tail was a partial character that got
             # completed: re-emit from the common prefix
@@ -175,7 +189,7 @@ def reply_stream(model, tok, history, user_text, system, temperature, top_p, max
         if delta:
             yield delta
         prev = text
-    return extract_assistant_text(tok, new_ids)
+    return extract_assistant_text(tok, new_ids, stop=stop)
 
 
 def parse_command(line: str) -> tuple[str, str] | None:
@@ -191,10 +205,10 @@ def parse_command(line: str) -> tuple[str, str] | None:
     arg = parts[1].strip() if len(parts) > 1 else ""
     if name in ("help", "reset", "quit"):
         return name, ""
-    if name in ("temp", "topp", "topk", "maxnew", "seed", "system", "save"):
+    if name in ("temp", "topp", "topk", "minp", "maxnew", "seed", "system", "save", "stop"):
         if not arg:
             return "error", f"usage: {USAGE[name]}"
-        if name in ("temp", "topp") and _to_float(arg) is None:
+        if name in ("temp", "topp", "minp") and _to_float(arg) is None:
             return "error", f"usage: {USAGE[name]} (a number, e.g. 0.8)"
         if name in ("topk", "maxnew", "seed") and _to_int(arg) is None:
             return "error", f"usage: {USAGE[name]} (an integer)"
@@ -244,16 +258,36 @@ def _run_repl(model, tok, args, system, history) -> None:
                 print("history cleared")
                 continue
             if name == "temp":
-                args.temperature = _to_float(arg)
+                value = _to_float(arg)
+                if value < 0:
+                    print("temperature must be >= 0 (0 = greedy)")
+                    continue
+                args.temperature = value
                 print(f"temperature = {args.temperature}")
                 continue
             if name == "topp":
-                args.top_p = _to_float(arg)
+                value = _to_float(arg)
+                if not 0 < value <= 1:
+                    print("top_p must be in (0, 1]")
+                    continue
+                args.top_p = value
                 print(f"top_p = {args.top_p}")
                 continue
             if name == "topk":
-                args.top_k = _to_int(arg)
+                value = _to_int(arg)
+                if value < 0:
+                    print("top_k must be >= 0 (0 disables)")
+                    continue
+                args.top_k = value
                 print(f"top_k = {args.top_k}")
+                continue
+            if name == "minp":
+                value = _to_float(arg)
+                if not 0 <= value <= 1:
+                    print("min_p must be in [0, 1] (0 disables)")
+                    continue
+                args.min_p = value
+                print(f"min_p = {args.min_p}")
                 continue
             if name == "maxnew":
                 n = _to_int(arg)
@@ -271,29 +305,36 @@ def _run_repl(model, tok, args, system, history) -> None:
                 system = arg
                 print(f"system prompt set ({len(system)} chars)")
                 continue
+            if name == "stop":
+                args.stop = arg
+                print(f"stop string = {arg!r}" if arg else "stop string cleared")
+                continue
             if name == "save":
                 p = Path(arg).expanduser()
-                if not p.is_absolute() and not p.parent.exists():
+                # absolute paths need their parents created too (v0.5.0 fix:
+                # the old branch only made dirs for relative paths)
+                if p.parent and not p.parent.exists():
                     p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_text("\n\n".join(f"{r.capitalize()}: {t}" for r, t in history))
                 print(f"saved to {p}")
                 continue
 
         print("Assistant:", end=" ", flush=True)
+        stop = (args.stop,) if args.stop else ()
         if args.no_stream:
             text = reply(model, tok, history, user, system,
                          args.temperature, args.top_p, args.max_new,
-                         top_k=args.top_k)
+                         top_k=args.top_k, min_p=args.min_p, stop=stop)
             print(text)
         else:
             gen = reply_stream(model, tok, history, user, system,
                                args.temperature, args.top_p, args.max_new,
-                               top_k=args.top_k)
+                               top_k=args.top_k, min_p=args.min_p, stop=stop)
             while True:
                 try:
                     delta = next(gen)
-                except StopIteration as stop:
-                    text = stop.value
+                except StopIteration as halt:
+                    text = halt.value
                     break
                 print(delta, end="", flush=True)
             print()
@@ -309,6 +350,10 @@ def main() -> None:
     ap.add_argument("--top-p", type=float, default=0.9)
     ap.add_argument("--top-k", type=int, default=50,
                     help="top-k sampling (0 disables)")
+    ap.add_argument("--min-p", type=float, default=0.0,
+                    help="min-p sampling: keep tokens with p >= min_p * max_p (0 disables)")
+    ap.add_argument("--stop", type=str, default="User:",
+                    help="stop string that ends a reply (empty string disables)")
     ap.add_argument("--max-new", type=int, default=128)
     ap.add_argument("--no-stream", action="store_true", help="print the reply only when finished")
     ap.add_argument("--checkpoint", type=str, default="")
@@ -320,8 +365,10 @@ def main() -> None:
     system = args.system
 
     if args.prompt:
+        stop = (args.stop,) if args.stop else ()
         print(reply(model, tok, history, args.prompt, system,
-                    args.temperature, args.top_p, args.max_new, top_k=args.top_k))
+                    args.temperature, args.top_p, args.max_new, top_k=args.top_k,
+                    min_p=args.min_p, stop=stop))
         return
 
     _run_repl(model, tok, args, system, history)

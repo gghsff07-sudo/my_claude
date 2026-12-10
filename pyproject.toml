@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fable-lm"
-version = "0.4.1"
-description = "A miniature Fable-5.2-style language model: byte-BPE tokenizer, decoder-only transformer, training loop, chat CLI — all from scratch, plus a Hugging Face wrapper."
+version = "0.5.0"
+description = "A miniature Fable-5.2-style language model: byte-BPE tokenizer, decoder-only transformer with modern opt-in blocks (RMSNorm/SwiGLU/RoPE), training loop, chat CLI, OpenAI-compatible local server — all from scratch, plus a Hugging Face wrapper."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { file = "LICENSE" }
@@ -41,6 +41,7 @@ fable-eval = "fable_lm.eval:main"
 fable-bench = "fable_lm.bench:main"
 fable-scale = "fable_lm.scale:main"
 fable-attempt = "fable_lm.attempt:main"
+fable-serve = "fable_lm.serve:main"
 
 [project.urls]
 Repository = "https://github.com/gghsff07-sudo/my_claude"
@@ -48,6 +49,9 @@ Model = "https://huggingface.co/dev-sandakelum/fable-mini"
 
 [tool.setuptools]
 packages = ["fable_lm", "hf_fable"]
+
+[tool.setuptools.package-data]
+fable_lm = ["py.typed"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

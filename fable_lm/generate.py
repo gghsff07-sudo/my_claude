@@ -37,12 +37,26 @@ def _apply_repetition_penalty(
 
 
 def _sample_next(
-    logits: torch.Tensor, temperature: float, top_k: int, top_p: float
+    logits: torch.Tensor,
+    temperature: float,
+    top_k: int,
+    top_p: float,
+    min_p: float = 0.0,
 ) -> torch.Tensor:
-    """Pick the next token id from (1, V) logits. Returns (1, 1)."""
+    """Pick the next token id from (1, V) logits. Returns (1, 1).
+
+    Filters apply in the HF order: temperature, then min_p, then top-k, then
+    top-p. min_p keeps only tokens whose probability is at least min_p times
+    the probability of the most likely token (a relative floor, so it adapts
+    to how peaked the distribution is).
+    """
     if temperature <= 0:  # greedy path
         return torch.argmax(logits, dim=-1, keepdim=True)
     logits = logits / max(1e-5, temperature)
+    if min_p > 0.0:
+        probs = F.softmax(logits, dim=-1)
+        floor = min_p * probs.max(dim=-1, keepdim=True).values
+        logits = logits.masked_fill(probs < floor, float("-inf"))
     if top_k and top_k < logits.size(-1):
         kth = torch.topk(logits, top_k, dim=-1).values[..., -1, None]
         logits = logits.masked_fill(logits < kth, float("-inf"))
@@ -68,6 +82,7 @@ def generate_stream(
     repetition_penalty: float = 1.2,
     eos_ids: tuple[int, ...] = (),
     use_cache: bool = True,
+    min_p: float = 0.0,
 ) -> Iterator[torch.Tensor]:
     """Yield each newly sampled token as a (1, 1) int64 tensor.
 
@@ -92,7 +107,7 @@ def generate_stream(
     for _ in range(max_new_tokens):
         if repetition_penalty != 1.0:
             logits = _apply_repetition_penalty(logits, set(idx[0].tolist()), repetition_penalty)
-        nxt = _sample_next(logits, temperature, top_k, top_p)
+        nxt = _sample_next(logits, temperature, top_k, top_p, min_p)
         idx = torch.cat([idx, nxt], dim=1)
         yield nxt
         if int(nxt[0, 0]) in eos_set:
@@ -119,6 +134,7 @@ def generate(
     repetition_penalty: float = 1.2,
     eos_ids: tuple[int, ...] = (),
     use_cache: bool = True,
+    min_p: float = 0.0,
 ) -> torch.Tensor:
     """Autoregressive sampling with temperature, top-p, top-k and repetition
     penalty. Stops at any eos_id (which is kept in the output) or when the
@@ -134,6 +150,7 @@ def generate(
         repetition_penalty=repetition_penalty,
         eos_ids=eos_ids,
         use_cache=use_cache,
+        min_p=min_p,
     ):
         out = torch.cat([out, nxt], dim=1)
     return out
@@ -164,12 +181,15 @@ def cue_tokens(tokenizer) -> list[int]:
     return tokenizer.encode("Assistant:")
 
 
-def extract_assistant_text(tokenizer, out_ids: list[int]) -> str:
+def extract_assistant_text(tokenizer, out_ids: list[int], stop: tuple[str, ...] = ()) -> str:
     """Take generated ids, strip specials, and cut at a new 'User:' marker if
-    the model hallucinated one."""
+    the model hallucinated one (plus any caller-supplied stop string)."""
     text = tokenizer.decode(out_ids)
     for marker in ("<|eos|>", "<|doc|>", "<|pad|>"):
         text = text.replace(marker, "")
+    for s in stop:
+        if s and s in text:
+            text = text.split(s)[0]
     if "User:" in text:
         text = text.split("User:")[0]
     return text.strip()

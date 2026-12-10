@@ -4,18 +4,20 @@ Usage:
     python -m fable_lm.train --steps 600 --run-name run1
 
 Includes: AdamW with weight decay on matrix params, linear warmup + cosine
-decay to 10% of peak, global-norm gradient clipping, periodic and best
-checkpoints (model + optimizer state, so --resume continues training rather
-than restarting the optimizer), CSV + stdout logging, and early stopping on
-val loss.
+decay to a configurable floor, global-norm gradient clipping, gradient
+accumulation, optional bf16 autocast, periodic and best checkpoints (model +
+optimizer state, so --resume continues training rather than restarting the
+optimizer), CSV + stdout logging, and early stopping on val loss.
 """
 
 from __future__ import annotations
 
 import argparse
 import csv
+import json
 import math
 import time
+from contextlib import nullcontext
 from dataclasses import asdict
 from pathlib import Path
 
@@ -49,25 +51,43 @@ class TokenWindowDataset(Dataset):
         return x, y
 
 
-def get_lr(step: int, warmup: int, total_steps: int, peak: float) -> float:
+def get_lr(
+    step: int, warmup: int, total_steps: int, peak: float, min_ratio: float = 0.1
+) -> float:
+    """Linear warmup then cosine decay to min_ratio * peak (default 10%)."""
     if step < warmup:
         return peak * (step + 1) / warmup
     frac = (step - warmup) / max(1, total_steps - warmup)
     frac = min(1.0, frac)
-    return peak * (0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * frac)))
+    return peak * (min_ratio + (1.0 - min_ratio) * 0.5 * (1 + math.cos(math.pi * frac)))
 
 
 @torch.no_grad()
 def evaluate(model: FableLM, loader: DataLoader, device: torch.device) -> float:
+    """Token-weighted mean val loss (a short final batch must not count as much
+    as a full one, which the old batch-mean average did)."""
     model.eval()
-    losses, n = 0.0, 0
+    total_loss, total_tokens = 0.0, 0
     for x, y in loader:
         x, y = x.to(device), y.to(device)
         _, loss = model(x, y)
-        losses += loss.item()
-        n += 1
+        n = int((y != -100).sum())
+        total_loss += loss.item() * n
+        total_tokens += n
     model.train()
-    return losses / max(1, n)
+    return total_loss / max(1, total_tokens)
+
+
+def pick_device(name: str) -> torch.device:
+    """--device auto picks cuda > mps > cpu; an explicit name is used as-is."""
+    if name != "auto":
+        return torch.device(name)
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    mps = getattr(torch.backends, "mps", None)
+    if mps is not None and mps.is_available():
+        return torch.device("mps")
+    return torch.device("cpu")
 
 
 def save_ckpt(
@@ -115,11 +135,30 @@ def main() -> None:
     ap.add_argument("--dialogue-mult", type=int, default=1,
                     help="extra repetition for dialogue docs (upweights chat style)")
     ap.add_argument("--resume", type=str, default="", help="checkpoint path to resume from")
+    ap.add_argument("--accum", type=int, default=1,
+                    help="gradient accumulation micro-batches per optimizer step")
+    ap.add_argument("--amp", action="store_true",
+                    help="bf16 autocast for the forward pass (no GradScaler needed)")
+    ap.add_argument("--threads", type=int, default=2,
+                    help="torch CPU threads (0 = let torch pick)")
+    ap.add_argument("--device", type=str, default="auto",
+                    help="auto | cpu | cuda | mps")
+    ap.add_argument("--min-lr-ratio", type=float, default=0.1,
+                    help="cosine floor as a fraction of peak lr")
+    ap.add_argument("--norm-type", choices=["layernorm", "rmsnorm"], default="layernorm",
+                    help="block/final norm (default: classic LayerNorm)")
+    ap.add_argument("--ffn-type", choices=["gelu", "swiglu"], default="gelu",
+                    help="feed-forward variant (default: classic GELU)")
+    ap.add_argument("--pos-type", choices=["learned", "rope"], default="learned",
+                    help="position embeddings (default: learned absolute)")
+    ap.add_argument("--no-tie-embeddings", action="store_true",
+                    help="use a separate output head instead of tied embeddings")
     args = ap.parse_args()
 
     torch.manual_seed(args.seed)
-    device = torch.device("cpu")
-    torch.set_num_threads(2)
+    device = pick_device(args.device)
+    if args.threads > 0:
+        torch.set_num_threads(args.threads)
 
     # ---------- data ----------
     docs = load_documents()
@@ -158,10 +197,21 @@ def main() -> None:
     val_loader = DataLoader(val_ds, batch_size=args.batch_size)
     print(f"windows: {len(train_ds)} train x{args.data_mult}, {len(val_ds)} val (ctx {ctx})")
 
-    # ---------- model ----------
-    cfg = ModelConfig(vocab_size=tokenizer.vocab_size, context_len=ctx)
+    # ---------- model (a resume always rebuilds the checkpoint's architecture) ----------
+    resume_ck = None
+    if args.resume:
+        resume_ck = torch.load(args.resume, map_location=device, weights_only=True)
+        cfg = ModelConfig(**resume_ck["cfg"])
+    else:
+        cfg = ModelConfig(
+            vocab_size=tokenizer.vocab_size, context_len=ctx,
+            norm_type=args.norm_type, ffn_type=args.ffn_type, pos_type=args.pos_type,
+            tie_embeddings=not args.no_tie_embeddings,
+        )
     model = FableLM(cfg).to(device)
-    print(f"model: {model.num_params():,} params ({cfg.n_layers}L x d{cfg.d_model} x ff{cfg.d_ff})")
+    print(f"model: {model.num_params():,} params ({cfg.n_layers}L x d{cfg.d_model} x ff{cfg.d_ff}, "
+          f"{cfg.norm_type}/{cfg.ffn_type}/{cfg.pos_type}, "
+          f"{'tied' if cfg.tie_embeddings else 'untied'} head)")
 
     # ---------- optimizer (before resume: the moments are restored into it) ----------
     decay, no_decay = [], []
@@ -179,8 +229,8 @@ def main() -> None:
     )
 
     start_step, best_val = 0, float("inf")
-    if args.resume:
-        ck = torch.load(args.resume, map_location=device, weights_only=True)
+    if resume_ck is not None:
+        ck = resume_ck
         model.load_state_dict(ck["model"])
         start_step, best_val = ck["step"] + 1, ck.get("best_val", float("inf"))
         if ck.get("opt"):
@@ -200,6 +250,13 @@ def main() -> None:
         logger.writerow(["step", "lr", "train_loss", "val_loss", "val_ppl",
                          "tokens_per_s", "elapsed_s"])
 
+    # machine-readable record of exactly how this run was configured
+    (run_dir / "config.json").write_text(json.dumps(
+        {**vars(args), "device": str(device), "params": model.num_params(),
+         "vocab_size": tokenizer.vocab_size, "torch": torch.__version__},
+        indent=2))
+    use_amp = args.amp and device.type in ("cpu", "cuda")
+
     # ---------- loop ----------
     print(f"training {args.steps} steps: lr {args.lr}, warmup {args.warmup}, clip {args.clip}")
     model.train()
@@ -208,29 +265,40 @@ def main() -> None:
     it = iter(train_loader)
     bad_vals = 0
     while step < args.steps:
-        try:
-            x, y = next(it)
-        except StopIteration:
-            it = iter(train_loader)
-            x, y = next(it)
-        x, y = x.to(device), y.to(device)
-
-        lr = get_lr(step, args.warmup, args.steps, args.lr)
+        lr = get_lr(step, args.warmup, args.steps, args.lr, args.min_lr_ratio)
         for g in opt.param_groups:
             g["lr"] = lr
 
-        _, loss = model(x, y)
+        # gradient accumulation: `accum` micro-batches per optimizer step, each
+        # micro-batch loss scaled by 1/accum so the gradient is the mean
         opt.zero_grad(set_to_none=True)
-        loss.backward()
+        micro_losses = []
+        for _ in range(args.accum):
+            try:
+                x, y = next(it)
+            except StopIteration:
+                it = iter(train_loader)
+                x, y = next(it)
+            x, y = x.to(device), y.to(device)
+            ctx_mgr = (
+                torch.autocast(device_type=device.type, dtype=torch.bfloat16)
+                if use_amp else nullcontext()
+            )
+            with ctx_mgr:
+                _, loss = model(x, y)
+            (loss / args.accum).backward()
+            micro_losses.append(loss.item())
+        train_loss = sum(micro_losses) / len(micro_losses)
         gnorm = torch.nn.utils.clip_grad_norm_(model.parameters(), args.clip)
         opt.step()
 
-        tokens_per_s = (step - start_step + 1) * args.batch_size * ctx / max(1e-9, time.time() - t0)
+        tokens_per_s = ((step - start_step + 1) * args.accum * args.batch_size * ctx
+                        / max(1e-9, time.time() - t0))
 
         if (step + 1) % args.val_every == 0 or step + 1 == args.steps:
             val_loss = evaluate(model, val_loader, device)
             val_ppl = math.exp(min(20.0, val_loss))
-            logger.writerow([step + 1, f"{lr:.2e}", f"{loss.item():.4f}",
+            logger.writerow([step + 1, f"{lr:.2e}", f"{train_loss:.4f}",
                              f"{val_loss:.4f}", f"{val_ppl:.2f}", f"{tokens_per_s:.0f}",
                              f"{time.time()-t0:.1f}"])
             log_f.flush()
@@ -240,7 +308,7 @@ def main() -> None:
                 save_ckpt(ckpt_dir / "best.pt", model, opt, cfg, step, best_val, tok_path)
             else:
                 bad_vals += 1
-            print(f"step {step+1:5d} | lr {lr:.2e} | train {loss.item():.4f} | "
+            print(f"step {step+1:5d} | lr {lr:.2e} | train {train_loss:.4f} | "
                   f"val {val_loss:.4f} (ppl {val_ppl:.2f}) | gnorm {gnorm:.2f} "
                   f"| {tokens_per_s:.0f} tok/s{star}")
             if bad_vals >= args.patience:

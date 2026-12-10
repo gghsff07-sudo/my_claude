@@ -22,7 +22,7 @@ dst = Path(sys.argv[2]) if len(sys.argv) > 2 else REPO / "checkpoints" / "best.p
 if not src.is_file():
     raise SystemExit(f"no checkpoint at {src}")
 
-ck = torch.load(src, map_location="cpu", weights_only=False)
+ck = torch.load(src, map_location="cpu", weights_only=True)
 ck["model"] = {k: v.to(torch.float32) for k, v in ck["model"].items()}
 dst.parent.mkdir(parents=True, exist_ok=True)
 torch.save(ck, dst)
