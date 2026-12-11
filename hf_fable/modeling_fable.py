@@ -2,14 +2,14 @@
 
 Self-contained copy of the `fable_lm.FableLM` architecture (HF remote-code files
 must not import the repo package):
-  pre-LN decoder-only transformer, learned absolute positions, GELU FF,
-  fused bias-free QKV, tied input/output embeddings.
-Identical module tree and tensor names, so a checkpoint state dict loads
-unchanged:
+  pre-LN decoder-only transformer, learned absolute positions (or RoPE), GELU or
+  SwiGLU FF, fused bias-free QKV (optionally grouped-query), and a tied or
+  untied output head. Identical module tree and tensor names, so a checkpoint
+  state dict loads unchanged:
   tok_emb.weight, pos_emb.weight,
   blocks.{i}.ln1.{weight,bias}, blocks.{i}.attn.qkv.weight, blocks.{i}.attn.proj.weight,
   blocks.{i}.ln2.{weight,bias}, blocks.{i}.ff.fc.{weight,bias}, blocks.{i}.ff.proj.{weight,bias},
-  ln_f.{weight,bias}, head.weight (tied to tok_emb.weight)
+  ln_f.{weight,bias}, head.weight (tied to tok_emb.weight when tie_word_embeddings)
 
 forward(input_ids, attention_mask, labels) -> CausalLMOutputWithPast, with an
 optional DynamicCache KV cache for generate(). Supports temperature, top_p,
@@ -66,14 +66,21 @@ def _ffn(cfg: FableConfig) -> nn.Module:
 
 
 class CausalSelfAttention(nn.Module):
-    """Fused-QKV multi-head self-attention, bias-free, with KV-cache support."""
+    """Fused-QKV multi-head self-attention, bias-free, with KV-cache support.
+
+    v0.6.0 supports grouped-query attention: when num_key_value_heads <
+    num_attention_heads the K/V projections are smaller and each KV head is
+    shared by n_heads/n_kv query heads (the cache stays compact).
+    """
 
     def __init__(self, cfg: FableConfig):
         super().__init__()
         assert cfg.hidden_size % cfg.num_attention_heads == 0
         self.n_heads = cfg.num_attention_heads
+        self.n_kv = cfg.num_key_value_heads or cfg.num_attention_heads
         self.d_head = cfg.hidden_size // cfg.num_attention_heads
-        self.qkv = nn.Linear(cfg.hidden_size, 3 * cfg.hidden_size, bias=False)
+        self.d_kv = self.n_kv * self.d_head
+        self.qkv = nn.Linear(cfg.hidden_size, cfg.hidden_size + 2 * self.d_kv, bias=False)
         self.proj = nn.Linear(cfg.hidden_size, cfg.hidden_size, bias=False)
         self.use_rope = cfg.pos_type == "rope"
         self.rope_theta = cfg.rope_theta
@@ -98,11 +105,11 @@ class CausalSelfAttention(nn.Module):
     def forward(self, x, attn_mask_4d, past_key_values=None, layer_idx=0, use_cache=True,
                 positions=None):
         B, T, C = x.shape
-        qkv = self.qkv(x)  # (B, T, 3C)
-        q, k, v = qkv.split(C, dim=2)
+        qkv = self.qkv(x)  # (B, T, d_model + 2*d_kv)
+        q, k, v = qkv.split([C, self.d_kv, self.d_kv], dim=2)
         q = q.view(B, T, self.n_heads, self.d_head).transpose(1, 2)  # (B, nh, T, dh)
-        k = k.view(B, T, self.n_heads, self.d_head).transpose(1, 2)
-        v = v.view(B, T, self.n_heads, self.d_head).transpose(1, 2)
+        k = k.view(B, T, self.n_kv, self.d_head).transpose(1, 2)
+        v = v.view(B, T, self.n_kv, self.d_head).transpose(1, 2)
 
         if self.use_rope:
             if positions is None:
@@ -111,6 +118,11 @@ class CausalSelfAttention(nn.Module):
 
         if past_key_values is not None:
             k, v = past_key_values.update(k, v, layer_idx)
+
+        if self.n_kv != self.n_heads:
+            rep = self.n_heads // self.n_kv
+            k = k.repeat_interleave(rep, dim=1)
+            v = v.repeat_interleave(rep, dim=1)
 
         att = (q @ k.transpose(-2, -1)) / math.sqrt(self.d_head)  # (B, nh, T, kv)
         if attn_mask_4d is not None:
@@ -192,13 +204,18 @@ class FableLMHeadModel(FablePreTrainedModel, GenerationMixin):
         )
         self.blocks = nn.ModuleList([Block(config) for _ in range(config.num_hidden_layers)])
         self.ln_f = _norm(config)
-        # tied output head: logits = ln_f(x) @ tok_emb.weight.T
+        # output head: tied to tok_emb when requested, separate otherwise
         self.head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
-        # Tie BEFORE post_init, exactly like fable_lm.FableLM ties before its
-        # apply(_init): then the init draw for `head` overwrites the shared
-        # tok_emb storage, and same-seed construction is bit-identical to the
-        # original. post_init()'s tie_weights() then re-ties a no-op.
-        self.head.weight = self.tok_emb.weight
+        if config.tie_word_embeddings:
+            # Tie BEFORE post_init, exactly like fable_lm.FableLM ties before its
+            # apply(_init): then the init draw for `head` overwrites the shared
+            # tok_emb storage, and same-seed construction is bit-identical to the
+            # original. post_init()'s tie_weights() then re-ties a no-op.
+            self.head.weight = self.tok_emb.weight
+            self._tied_weights_keys = {"head.weight": "tok_emb.weight"}
+        else:
+            # untied checkpoints carry a real head.weight in the state dict
+            self._tied_weights_keys = set()
         self.post_init()
 
     # ---- embeddings plumbing (needed by PreTrainedModel.tie_weights) ----
@@ -318,8 +335,12 @@ class FableLMHeadModel(FablePreTrainedModel, GenerationMixin):
     def num_params(self, non_embedding: bool = False) -> int:
         """fable_lm-compatible param count (tied head counted once)."""
         n = sum(p.numel() for p in self.parameters())
-        if non_embedding and self.pos_emb is not None:
-            n -= self.pos_emb.weight.numel()
+        if non_embedding:
+            n -= self.tok_emb.weight.numel()
+            if self.pos_emb is not None:
+                n -= self.pos_emb.weight.numel()
+            if not self.config.tie_word_embeddings:
+                n -= self.head.weight.numel()
         return n
 
 

@@ -77,3 +77,46 @@ def test_train_grows_vocab_deterministically():
     b = ByteBPETokenizer()
     b.train(TRAIN_TEXTS, 300)
     assert a.merges == b.merges
+
+
+def test_encode_batch_matches_encode(tok):
+    texts = ["hello world", "Assistant: sure", "日本語"]
+    assert tok.encode_batch(texts) == [tok.encode(t) for t in texts]
+    assert tok.encode_batch(texts, add_eos=True)[-1][-1] == SPECIAL_IDS["<|eos|>"]
+
+
+def test_tokenize_and_get_vocab(tok):
+    text = "User: hi"
+    tokens = tok.tokenize(text)
+    assert all(isinstance(t, str) for t in tokens)
+    assert "".join(
+        bytes(tok._char_byte(c) for c in t if t not in SPECIALS).decode("utf-8", "replace")
+        for t in tokens
+    ) == text
+    vocab = tok.get_vocab()
+    assert len(vocab) == tok.vocab_size == len(tok)
+    assert vocab[tok.vocab[0]] == 0
+    assert all(vocab[t] == i for i, t in enumerate(tok.vocab))
+
+
+def test_word_cache_returns_same_ids(tok):
+    """The v0.6.0 word cache must be transparent: repeated encodes are equal,
+    and the cached list is copied so callers cannot corrupt it."""
+    a = tok.encode("Assistant: Hello there, how are you?")
+    b = tok.encode("Assistant: Hello there, how are you?")
+    assert a == b
+    b.append(999)
+    assert tok.encode("Assistant: Hello there, how are you?") == a
+
+
+def test_decode_unknown_id_raises(tok):
+    with pytest.raises(ValueError):
+        tok.decode([tok.vocab_size + 7])
+
+
+def test_save_format_version_is_written(tmp_path, tok):
+    p = tmp_path / "tok.json"
+    tok.save(p)
+    import json
+
+    assert json.loads(p.read_text())["format"] == 2

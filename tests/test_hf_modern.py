@@ -18,15 +18,19 @@ def _pair(**opts):
     torch.manual_seed(0)
     core = FableLM(mc).eval()
 
+    hf_opts = {k: v for k, v in opts.items() if k not in ("n_kv_heads", "tie_embeddings")}
+    hf_opts["num_key_value_heads"] = opts.get("n_kv_heads")
+    hf_opts["tie_word_embeddings"] = opts.get("tie_embeddings", True)
     fc = FableConfig(
         vocab_size=64, max_position_embeddings=32, num_hidden_layers=2,
-        hidden_size=32, num_attention_heads=4, intermediate_size=64, **opts,
+        hidden_size=32, num_attention_heads=4, intermediate_size=64, **hf_opts,
     )
     torch.manual_seed(0)
     hf = FableLMHeadModel(fc).eval()
     missing, unexpected = hf.load_state_dict(core.state_dict(), strict=False)
     assert unexpected == [], unexpected
-    assert set(missing) <= {"head.weight"}, missing
+    allowed_missing = set() if opts.get("tie_embeddings") is False else {"head.weight"}
+    assert set(missing) <= allowed_missing, missing
     return core, hf
 
 
@@ -35,6 +39,9 @@ def _pair(**opts):
     dict(ffn_type="swiglu"),
     dict(pos_type="rope"),
     dict(norm_type="rmsnorm", ffn_type="swiglu", pos_type="rope"),
+    dict(tie_embeddings=False),
+    dict(n_kv_heads=1),
+    dict(n_kv_heads=2, pos_type="rope", tie_embeddings=False),
 ])
 def test_modern_hf_logits_match_core(opts):
     core, hf = _pair(**opts)
@@ -69,3 +76,35 @@ def test_hf_config_defaults_are_classic():
     assert cfg.ffn_type == "gelu"
     assert cfg.pos_type == "learned"
     assert cfg.rope_theta == 10000.0
+    assert cfg.num_key_value_heads is None
+    assert cfg.tie_word_embeddings is True
+    assert cfg.n_kv_heads == cfg.num_attention_heads
+
+
+def test_convert_script_handles_untied_gqa(tmp_path):
+    """The v0.6.0 export path must keep a real head for untied checkpoints and
+    serialize the GQA head count, with full logits parity after the round trip."""
+    import json
+    from dataclasses import asdict
+
+    from safetensors import safe_open
+
+    from scripts.convert_to_hf import convert, verify_parity
+
+    c = ModelConfig(vocab_size=64, context_len=512, n_layers=2, d_model=32,
+                    n_heads=4, d_ff=64, n_kv_heads=1, tie_embeddings=False)
+    torch.manual_seed(0)
+    core = FableLM(c).eval()
+    ck = {"model": core.state_dict(), "cfg": asdict(c), "step": 1,
+          "best_val": 4.0, "tokenizer": ""}
+    ckpt = tmp_path / "model.pt"
+    torch.save(ck, ckpt)
+    out = tmp_path / "hf"
+
+    convert(ckpt, out, fp16=False, tokenizer_dir=None)
+    cfg = json.loads((out / "config.json").read_text())
+    assert cfg["num_key_value_heads"] == 1
+    assert cfg["tie_word_embeddings"] is False
+    with safe_open(out / "model.safetensors", framework="pt") as f:
+        assert "head.weight" in f.keys()
+    assert verify_parity(ckpt, out, n_samples=2) < 1e-4

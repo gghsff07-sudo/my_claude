@@ -84,3 +84,21 @@ token's permissions were later updated on GitHub's side; pushes now work.
 - [x] fable_lm/serve.py + fable-serve: OpenAI-compatible HTTP server with SSE
 - [x] HF wrapper: same modern switches, parity-tested; untied export guarded
 - [x] 46 new tests (147 total), ruff clean; shipped checkpoint + HF parity 0.0
+
+## v0.6.0 (2026-12-12) — training quality, inference switches, hardened server
+
+- [x] Full audit: 21 findings (cross-document attention leak, hardcoded context,
+      no grad checkpointing, silent unsupported server params, unbounded bodies,
+      no auth/CORS, tokenizer/model vocab mismatch, untied/GQA export gap, stale
+      stop/save/eval/tokenizer APIs) — AUDIT-v0.6.0.md
+- [x] Model: GQA (n_kv_heads), optional SDPA, document-aware packed masks and
+      positions, label smoothing, gradient checkpointing; defaults bit-identical
+- [x] Training: full architecture CLI, --context-len, --data-dir, --pack-docs,
+      four LR schedules, --label-smoothing, --grad-ckpt, vocab-mismatch guard
+- [x] Sampling/chat: typical_p, logit_bias, seed, /typical, /load, /stop fix
+- [x] Server: bearer auth, CORS, body cap (413), timeout, max-token cap,
+      /v1/models/{id}, /metrics, stream usage, unsupported params -> 400
+- [x] Eval: token accuracy + format adherence/leak metrics; re-measured the
+      shipped model (val 5.0893, acc 0.171, adherence 1.00)
+- [x] HF: untied head + GQA export support, artifact rebuilt, parity 0.0
+- [x] 65 new tests (212 total), ruff clean; shipped checkpoint unchanged

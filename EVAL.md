@@ -82,6 +82,27 @@ texts, dialogue upweight drawn from the train split only.
 train loss 4.3574 (ppl 78.05), val loss 5.0893 (ppl 162.27), diversity
 d1 0.790 / d2 0.972 / d3 0.991. Full curve in `results/run3_log.csv`.
 
+### v0.6.0 re-measure (2026-12-12, same checkpoint)
+
+The v0.6.0 upgrade does not retrain; it adds token accuracy and format metrics
+to the evaluator. Re-running `fable_lm.eval` on the unchanged shipped model:
+
+| Measure | Train | Val |
+| --- | --- | --- |
+| Loss | 4.3757 | 5.0893 |
+| Perplexity | 79.50 | 162.28 |
+| Token accuracy | 0.231 | 0.171 |
+
+The small train-loss difference from the training-time figure (4.3757 vs
+4.3574) is expected: one is the last optimizer-step running average, the
+other is a full pass over the train split with the same token-weighted loss.
+
+Format metrics over the 12 fixed samples: **adherence 1.00, leak rate 0.00,
+empty rate 0.00, average 45.6 words**. Every reply stays inside the
+`User:`/`Assistant:` scaffold and stops on eos — but the samples below show
+that the content is still word soup. Format adherence is a mechanical property,
+not a quality claim.
+
 **How to read run2 (4.16) vs run3 (5.09).** The higher number is the honest
 one, not a regression. Three effects move it: (1) the leak is gone — no val
 document was ever trained on; (2) the val split grew from 1 document to 3,
@@ -190,8 +211,9 @@ the machine-readable copy).
 1. Perplexity is on this repo's corpus only — it says nothing about general
    language ability.
 2. Samples were eyeballed, not human-scored. distinct-1/2/3 diversity is
-   computed since v0.2.0 (see `results/eval_results.json`), but no
-   semantic-quality metric exists — nothing can be, at this scale.
+   computed since v0.2.0; v0.6.0 adds mechanical format counters (empty,
+   `User:` leak, special-token leak, adherence). No semantic-quality metric
+   exists — nothing can be, at this scale.
 3. The system-prompt slot was exercised only through the default persona line;
    no A/B comparison of system prompts was run.
 4. Single seed (42) for training, single seed (7) for sampling; no variance

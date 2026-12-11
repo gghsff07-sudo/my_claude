@@ -43,6 +43,10 @@ class ByteBPETokenizer:
         self._ranks = {pair: i for i, pair in enumerate(self.merges)}
         self._id_cache: dict[str, int] = {}
         self._cache_len = -1
+        # word -> ids cache: encoding a word re-scans its merges, so a large
+        # corpus pays that cost once per distinct word (v0.6.0). The cache is
+        # keyed on the vocabulary and cleared whenever merges are rebuilt.
+        self._word_cache: dict[str, list[int]] = {}
 
     # ---------- byte <-> printable char helpers (GPT-2 style) ----------
     # bijection: bytes 33-126 -> chars 33-126, bytes 161-255 -> chars 161-255,
@@ -147,6 +151,9 @@ class ByteBPETokenizer:
         return self._id_cache[tok]
 
     def _encode_word(self, word: str) -> list[int]:
+        cached = self._word_cache.get(word)
+        if cached is not None:
+            return list(cached)
         parts = [self._byte_char(b) for b in word.encode("utf-8")]
         while len(parts) > 1:
             # find the lowest-rank (earliest learned) adjacent pair
@@ -166,7 +173,8 @@ class ByteBPETokenizer:
                 # byte-level tokens are all in vocab; this is unreachable safety
                 for ch in p:
                     ids.append(self._token_id(ch))
-        return ids
+        self._word_cache[word] = ids
+        return list(ids)
 
     def encode(self, text: str, add_eos: bool = False) -> list[int]:
         ids: list[int] = []
@@ -183,6 +191,18 @@ class ByteBPETokenizer:
             ids.append(SPECIAL_IDS["<|eos|>"])
         return ids
 
+    def encode_batch(self, texts: list[str], add_eos: bool = False) -> list[list[int]]:
+        """Encode a list of texts (one id list per text)."""
+        return [self.encode(text, add_eos=add_eos) for text in texts]
+
+    def tokenize(self, text: str, add_eos: bool = False) -> list[str]:
+        """Token strings (not ids) — useful for debugging the pre-tokenizer."""
+        return [self.vocab[i] for i in self.encode(text, add_eos=add_eos)]
+
+    def get_vocab(self) -> dict[str, int]:
+        """Token string -> id for the whole vocabulary."""
+        return {token: i for i, token in enumerate(self.vocab)}
+
     def decode(self, ids: list[int]) -> str:
         out: list[str] = []
         buf: list[int] = []  # raw bytes of ordinary tokens, decoded as UTF-8
@@ -193,6 +213,8 @@ class ByteBPETokenizer:
                 buf.clear()
 
         for i in ids:
+            if not 0 <= i < len(self.vocab):
+                raise ValueError(f"unknown token id {i} (vocab size {len(self.vocab)})")
             tok = self.vocab[i]
             if tok in SPECIAL_IDS:
                 flush()
@@ -209,6 +231,7 @@ class ByteBPETokenizer:
             json.dumps(
                 {
                     "type": "byte_bpe",
+                    "format": 2,
                     "specials": SPECIALS,
                     "merges": [list(p) for p in self.merges],
                 },
@@ -224,4 +247,7 @@ class ByteBPETokenizer:
 
     @property
     def vocab_size(self) -> int:
+        return len(self.vocab)
+
+    def __len__(self) -> int:
         return len(self.vocab)

@@ -79,3 +79,31 @@ def test_top_p_bounds():
     for p in (0.1, 0.5, 0.9, 1.0):
         out = generate(model, idx, 3, temperature=0.9, top_p=p)
         assert out.shape[1] == idx.shape[1] + 3
+
+
+def test_logit_bias_changes_greedy_choice():
+    from fable_lm.generate import _sample_next
+
+    logits = torch.tensor([[2.0, 1.0, 0.0, -1.0]])
+    assert int(_sample_next(logits, 0.0, 0, 1.0)[0, 0]) == 0
+    # +10 on token 2 is enough to win; the bias is applied even at t=0
+    assert int(_sample_next(logits, 0.0, 0, 1.0, logit_bias={2: 10.0})[0, 0]) == 2
+
+
+def test_typical_p_1_keeps_every_token_and_small_value_cuts_tail():
+    from fable_lm.generate import _apply_typical_p
+
+    logits = torch.tensor([[4.0, 3.0, 2.0, 1.0, 0.0]])
+    full = _apply_typical_p(logits.clone(), 1.0)
+    assert torch.equal(full, logits)  # nothing filtered at typical_p = 1
+    cut = _apply_typical_p(logits.clone(), 0.2)
+    kept = int(torch.isfinite(cut).sum())
+    assert 1 <= kept < logits.size(-1)
+
+
+def test_generate_accepts_typical_p_and_logit_bias():
+    tok, model = _tok_model()
+    idx = torch.tensor([tok.encode("hello")], dtype=torch.long)
+    out = generate(model, idx, 4, temperature=0.9, top_p=1.0, typical_p=0.9,
+                   logit_bias={0: 0.5})
+    assert out.shape == (1, idx.shape[1] + 4)

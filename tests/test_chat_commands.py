@@ -3,9 +3,16 @@
 from dataclasses import asdict
 from pathlib import Path
 
+import pytest
 import torch
 
-from fable_lm.chat import _prompt_ids, parse_command, reply
+from fable_lm.chat import (
+    _prompt_ids,
+    load_conversation,
+    parse_command,
+    reply,
+    save_conversation,
+)
 from fable_lm.model import FableLM, ModelConfig
 from fable_lm.tokenizer import ByteBPETokenizer
 
@@ -29,11 +36,23 @@ def test_parse_command_valid():
 def test_parse_command_malformed_never_raises():
     # missing arguments / non-numeric values -> usage errors, not exceptions
     for line in ("/temp", "/topp", "/topk", "/maxnew", "/seed", "/save", "/system",
-                 "/temp abc", "/topp x", "/seed 1.5", "/topk few", "/maxnew lots",
+                 "/load", "/temp abc", "/topp x", "/seed 1.5", "/topk few", "/maxnew lots",
                  "/frobnicate 3"):
         cmd = parse_command(line)
         assert cmd is not None and cmd[0] == "error", line
         assert "usage" in cmd[1].lower() or "unknown" in cmd[1].lower(), line
+
+
+def test_stop_with_no_argument_clears_the_stop_string():
+    """v0.6.0 bug fix: the help text said '(empty clears it)', but parse_command
+    demanded an argument, so the documented clearing path was impossible."""
+    assert parse_command("/stop") == ("stop", "")
+    assert parse_command("/stop User:") == ("stop", "User:")
+
+
+def test_typical_command_is_parsed():
+    assert parse_command("/typical 0.9") == ("typical", "0.9")
+    assert parse_command("/typical abc")[0] == "error"
 
 
 def test_parse_command_plain_text_is_not_a_command():
@@ -106,3 +125,50 @@ def test_reply_accepts_top_k():
     torch.manual_seed(1)
     c = reply(model, tok, [], "hi", "", 0.8, 0.9, 8, top_k=5)
     assert a == c
+
+
+def test_reply_accepts_typical_p():
+    tok, model = _tiny_tok_model()
+    text = reply(model, tok, [], "hi", "", 0.9, 1.0, 6, typical_p=0.9)
+    assert isinstance(text, str)
+
+
+def test_save_load_conversation_roundtrip(tmp_path):
+    path = tmp_path / "chat.txt"
+    history = [("user", "hi there"), ("assistant", "hello!")]
+    save_conversation(path, "be brief", history)
+    system, loaded = load_conversation(path)
+    assert system == "be brief"
+    assert loaded == history
+
+
+def test_load_conversation_reads_v05_files(tmp_path):
+    """Old /save files had no system line and capitalized role names."""
+    path = tmp_path / "old.txt"
+    path.write_text("User: hi\n\nAssistant: hello\n")
+    system, history = load_conversation(path)
+    assert system == ""
+    assert history == [("user", "hi"), ("assistant", "hello")]
+
+
+def test_load_conversation_rejects_malformed_lines(tmp_path):
+    path = tmp_path / "bad.txt"
+    path.write_text("narrator: this is not a chat turn\n")
+    with pytest.raises(SystemExit):
+        load_conversation(path)
+
+
+def test_load_model_rejects_tokenizer_vocab_mismatch(tmp_path):
+    """A tokenizer whose vocab does not match the checkpoint would silently
+    produce out-of-range token ids; v0.6.0 refuses it with a clear message."""
+    from fable_lm.chat import load_model
+
+    cfg = ModelConfig(vocab_size=64, context_len=32, n_layers=1,
+                      d_model=16, n_heads=2, d_ff=16)
+    model = FableLM(cfg)
+    ck = {"model": model.state_dict(), "cfg": asdict(cfg), "step": 1,
+          "best_val": 4.0, "tokenizer": str(tmp_path / "missing.json")}
+    ckpt = tmp_path / "mismatch.pt"
+    torch.save(ck, ckpt)
+    with pytest.raises(SystemExit, match="tokenizer vocab"):
+        load_model(ckpt)

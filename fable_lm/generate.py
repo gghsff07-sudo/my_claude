@@ -36,23 +36,64 @@ def _apply_repetition_penalty(
     return logits
 
 
+def _apply_logit_bias(
+    logits: torch.Tensor, logit_bias: dict[int, float] | None
+) -> torch.Tensor:
+    """Add a fixed per-token bias (OpenAI `logit_bias` semantics)."""
+    if logit_bias:
+        for token_id, bias in logit_bias.items():
+            logits[0, int(token_id)] += float(bias)
+    return logits
+
+
+def _apply_typical_p(logits: torch.Tensor, typical_p: float) -> torch.Tensor:
+    """Locally typical sampling (Meister et al., 2022).
+
+    Keeps only tokens whose negative log-probability is close to the
+    distribution's entropy, cutting the tail of improbable tokens. The kept
+    set is the smallest one whose cumulative probability reaches typical_p;
+    at least one token always survives.
+    """
+    if typical_p <= 0.0:
+        return logits
+    normalized = F.log_softmax(logits, dim=-1)
+    probs = normalized.exp()
+    entropy = -(normalized * probs).nansum(dim=-1, keepdim=True)
+    shifted = torch.abs(-normalized - entropy)
+    sorted_shifted, sorted_idx = torch.sort(shifted, dim=-1, descending=False)
+    sorted_logits = logits.gather(-1, sorted_idx)
+    cumulative = F.softmax(sorted_logits, dim=-1).cumsum(dim=-1)
+    last = (cumulative < typical_p).sum(dim=-1, keepdim=True)
+    last = last.clamp(max=shifted.size(-1) - 1)
+    keep_sorted = sorted_shifted <= sorted_shifted.gather(-1, last)
+    remove = torch.ones_like(logits, dtype=torch.bool).scatter(-1, sorted_idx, ~keep_sorted)
+    return logits.masked_fill(remove, float("-inf"))
+
+
 def _sample_next(
     logits: torch.Tensor,
     temperature: float,
     top_k: int,
     top_p: float,
     min_p: float = 0.0,
+    typical_p: float = 0.0,
+    logit_bias: dict[int, float] | None = None,
 ) -> torch.Tensor:
     """Pick the next token id from (1, V) logits. Returns (1, 1).
 
-    Filters apply in the HF order: temperature, then min_p, then top-k, then
-    top-p. min_p keeps only tokens whose probability is at least min_p times
-    the probability of the most likely token (a relative floor, so it adapts
-    to how peaked the distribution is).
+    Filters apply in the order: logit_bias, temperature, typical_p, min_p,
+    top-k, top-p. min_p keeps only tokens whose probability is at least min_p
+    times the probability of the most likely token (a relative floor, so it
+    adapts to how peaked the distribution is). typical_p keeps the locally
+    typical set; at temperature <= 0 the bias still applies, then argmax wins.
     """
+    if logit_bias:
+        logits = _apply_logit_bias(logits, logit_bias)
     if temperature <= 0:  # greedy path
         return torch.argmax(logits, dim=-1, keepdim=True)
     logits = logits / max(1e-5, temperature)
+    if typical_p > 0.0:
+        logits = _apply_typical_p(logits, typical_p)
     if min_p > 0.0:
         probs = F.softmax(logits, dim=-1)
         floor = min_p * probs.max(dim=-1, keepdim=True).values
@@ -83,6 +124,8 @@ def generate_stream(
     eos_ids: tuple[int, ...] = (),
     use_cache: bool = True,
     min_p: float = 0.0,
+    typical_p: float = 0.0,
+    logit_bias: dict[int, float] | None = None,
 ) -> Iterator[torch.Tensor]:
     """Yield each newly sampled token as a (1, 1) int64 tensor.
 
@@ -105,9 +148,10 @@ def generate_stream(
     logits = logits[:, -1, :].float()  # (1, V)
 
     for _ in range(max_new_tokens):
+        logits = _apply_logit_bias(logits, logit_bias)
         if repetition_penalty != 1.0:
             logits = _apply_repetition_penalty(logits, set(idx[0].tolist()), repetition_penalty)
-        nxt = _sample_next(logits, temperature, top_k, top_p, min_p)
+        nxt = _sample_next(logits, temperature, top_k, top_p, min_p, typical_p)
         idx = torch.cat([idx, nxt], dim=1)
         yield nxt
         if int(nxt[0, 0]) in eos_set:
@@ -135,10 +179,12 @@ def generate(
     eos_ids: tuple[int, ...] = (),
     use_cache: bool = True,
     min_p: float = 0.0,
+    typical_p: float = 0.0,
+    logit_bias: dict[int, float] | None = None,
 ) -> torch.Tensor:
-    """Autoregressive sampling with temperature, top-p, top-k and repetition
-    penalty. Stops at any eos_id (which is kept in the output) or when the
-    context is full. idx: (1, T) int64; returns (1, T + n)."""
+    """Autoregressive sampling with temperature, top-p, top-k, min_p, typical_p,
+    logit bias and repetition penalty. Stops at any eos_id (which is kept in the
+    output) or when the context is full. idx: (1, T) int64; returns (1, T + n)."""
     out = idx
     for nxt in generate_stream(
         model,
@@ -151,6 +197,8 @@ def generate(
         eos_ids=eos_ids,
         use_cache=use_cache,
         min_p=min_p,
+        typical_p=typical_p,
+        logit_bias=logit_bias,
     ):
         out = torch.cat([out, nxt], dim=1)
     return out

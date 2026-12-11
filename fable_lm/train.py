@@ -4,10 +4,17 @@ Usage:
     python -m fable_lm.train --steps 600 --run-name run1
 
 Includes: AdamW with weight decay on matrix params, linear warmup + cosine
-decay to a configurable floor, global-norm gradient clipping, gradient
-accumulation, optional bf16 autocast, periodic and best checkpoints (model +
-optimizer state, so --resume continues training rather than restarting the
-optimizer), CSV + stdout logging, and early stopping on val loss.
+decay to a configurable floor (or linear / constant / warmup-stable-decay),
+global-norm gradient clipping, gradient accumulation, optional bf16 autocast,
+optional gradient checkpointing, document-aware packing, label smoothing,
+periodic and best checkpoints (model + optimizer state, so --resume continues
+training rather than restarting the optimizer), CSV + stdout logging, and
+early stopping on val loss.
+
+v0.6.0 exposes the full architecture on the command line: --n-layers,
+--d-model, --n-heads, --d-ff, --dropout, --rope-theta, --kv-heads, --attn-impl
+and --context-len. A resumed run always rebuilds the checkpoint's
+architecture and context length, so the flags cannot silently change it.
 """
 
 from __future__ import annotations
@@ -24,11 +31,18 @@ from pathlib import Path
 import torch
 from torch.utils.data import DataLoader, Dataset
 
-from fable_lm.data import build_token_stream, is_dialogue, load_documents, split_docs
-from fable_lm.model import FableLM, ModelConfig
+from fable_lm.data import (
+    build_packed_stream,
+    build_token_stream,
+    is_dialogue,
+    load_documents,
+    split_docs,
+)
+from fable_lm.model import ATTN_IMPLS, FableLM, ModelConfig
 from fable_lm.tokenizer import SPECIAL_IDS, ByteBPETokenizer
 
 REPO = Path(__file__).resolve().parents[1]
+SCHEDULES = ("cosine", "linear", "constant", "wsd")
 
 
 class TokenWindowDataset(Dataset):
@@ -51,26 +65,83 @@ class TokenWindowDataset(Dataset):
         return x, y
 
 
+class PackedTokenWindowDataset(Dataset):
+    """Packed windows plus segment ids for document-aware attention.
+
+    In addition to masking pad targets, the target at every document boundary
+    is masked: the last token of document A must not be trained to predict the
+    first token of document B, even though B follows it in the window.
+    """
+
+    def __init__(self, windows: list[tuple[list[int], list[int]]]):
+        self.windows = windows
+
+    def __len__(self) -> int:
+        return len(self.windows)
+
+    def __getitem__(self, i: int):
+        window, segments = self.windows[i]
+        x = torch.tensor(window, dtype=torch.long)
+        y = torch.roll(x, shifts=-1, dims=0)
+        y[y == SPECIAL_IDS["<|pad|>"]] = -100
+        y[-1] = -100
+        seg = torch.tensor(segments, dtype=torch.long)
+        boundary = seg[:-1] != seg[1:]
+        boundary_idx = torch.nonzero(boundary).squeeze(1)
+        y[boundary_idx] = -100
+        return x, y, seg
+
+
 def get_lr(
-    step: int, warmup: int, total_steps: int, peak: float, min_ratio: float = 0.1
+    step: int,
+    warmup: int,
+    total_steps: int,
+    peak: float,
+    min_ratio: float = 0.1,
+    schedule: str = "cosine",
+    wsd_stable_frac: float = 0.4,
 ) -> float:
-    """Linear warmup then cosine decay to min_ratio * peak (default 10%)."""
+    """Linear warmup, then the selected decay schedule.
+
+    cosine:  smooth cosine to min_ratio * peak (the v0.2-0.5 default).
+    linear:  straight line to the floor.
+    constant: stay at peak after warmup.
+    wsd:     warmup-stable-decay — peak until `wsd_stable_frac` of the
+             post-warmup run, then a linear decay to the floor (MiniCPM style).
+    """
+    if schedule not in SCHEDULES:
+        raise ValueError(f"schedule must be one of {SCHEDULES}, got {schedule!r}")
     if step < warmup:
         return peak * (step + 1) / warmup
     frac = (step - warmup) / max(1, total_steps - warmup)
     frac = min(1.0, frac)
+    if schedule == "constant":
+        return peak
+    if schedule == "linear":
+        return peak * (min_ratio + (1.0 - min_ratio) * (1.0 - frac))
+    if schedule == "wsd":
+        stable = min(1.0, max(0.0, wsd_stable_frac))
+        if frac <= stable:
+            return peak
+        decay = (frac - stable) / max(1e-9, 1.0 - stable)
+        return peak * (min_ratio + (1.0 - min_ratio) * (1.0 - decay))
     return peak * (min_ratio + (1.0 - min_ratio) * 0.5 * (1 + math.cos(math.pi * frac)))
 
 
 @torch.no_grad()
 def evaluate(model: FableLM, loader: DataLoader, device: torch.device) -> float:
     """Token-weighted mean val loss (a short final batch must not count as much
-    as a full one, which the old batch-mean average did)."""
+    as a full one, which the old batch-mean average did). Handles both plain
+    (x, y) batches and packed (x, y, segments) batches."""
     model.eval()
     total_loss, total_tokens = 0.0, 0
-    for x, y in loader:
+    for batch in loader:
+        x, y = batch[0], batch[1]
+        segments = batch[2] if len(batch) > 2 else None
         x, y = x.to(device), y.to(device)
-        _, loss = model(x, y)
+        if segments is not None:
+            segments = segments.to(device)
+        _, loss = model(x, y, segments=segments)
         n = int((y != -100).sum())
         total_loss += loss.item() * n
         total_tokens += n
@@ -134,25 +205,55 @@ def main() -> None:
     ap.add_argument("--data-mult", type=int, default=1, help="repeat corpus N times (more windows)")
     ap.add_argument("--dialogue-mult", type=int, default=1,
                     help="extra repetition for dialogue docs (upweights chat style)")
+    ap.add_argument("--data-dir", action="append", default=None, metavar="DIR",
+                    help="extra corpus directory of *.txt/*.md (repeatable)")
+    ap.add_argument("--val-frac", type=float, default=0.1,
+                    help="fraction of documents held out for validation")
+    ap.add_argument("--split-seed", type=int, default=42,
+                    help="document-level train/val split seed")
     ap.add_argument("--resume", type=str, default="", help="checkpoint path to resume from")
     ap.add_argument("--accum", type=int, default=1,
                     help="gradient accumulation micro-batches per optimizer step")
     ap.add_argument("--amp", action="store_true",
                     help="bf16 autocast for the forward pass (no GradScaler needed)")
+    ap.add_argument("--grad-ckpt", action="store_true",
+                    help="recompute blocks in backward: slower, much less activation memory")
     ap.add_argument("--threads", type=int, default=2,
                     help="torch CPU threads (0 = let torch pick)")
     ap.add_argument("--device", type=str, default="auto",
                     help="auto | cpu | cuda | mps")
     ap.add_argument("--min-lr-ratio", type=float, default=0.1,
-                    help="cosine floor as a fraction of peak lr")
+                    help="cosine/linear floor as a fraction of peak lr")
+    ap.add_argument("--schedule", choices=SCHEDULES, default="cosine",
+                    help="post-warmup lr schedule")
+    ap.add_argument("--wsd-stable-frac", type=float, default=0.4,
+                    help="for --schedule wsd: fraction of post-warmup at peak lr")
+    ap.add_argument("--label-smoothing", type=float, default=0.0,
+                    help="cross-entropy label smoothing (0 = off)")
     ap.add_argument("--norm-type", choices=["layernorm", "rmsnorm"], default="layernorm",
                     help="block/final norm (default: classic LayerNorm)")
     ap.add_argument("--ffn-type", choices=["gelu", "swiglu"], default="gelu",
                     help="feed-forward variant (default: classic GELU)")
     ap.add_argument("--pos-type", choices=["learned", "rope"], default="learned",
                     help="position embeddings (default: learned absolute)")
+    ap.add_argument("--rope-theta", type=float, default=10000.0,
+                    help="RoPE base frequency (only with --pos-type rope)")
     ap.add_argument("--no-tie-embeddings", action="store_true",
                     help="use a separate output head instead of tied embeddings")
+    ap.add_argument("--n-layers", type=int, default=4)
+    ap.add_argument("--d-model", type=int, default=256)
+    ap.add_argument("--n-heads", type=int, default=4)
+    ap.add_argument("--d-ff", type=int, default=768)
+    ap.add_argument("--dropout", type=float, default=0.0)
+    ap.add_argument("--kv-heads", type=int, default=None,
+                    help="grouped-query attention: number of KV heads (default = n-heads)")
+    ap.add_argument("--attn-impl", choices=ATTN_IMPLS, default="eager",
+                    help="eager (bit-identical default) or sdpa (torch fused attention)")
+    ap.add_argument("--context-len", type=int, default=512)
+    ap.add_argument("--pack-docs", action="store_true",
+                    help="pack documents into windows with block-diagonal attention "
+                         "(no cross-document attention; recommended over the "
+                         "default sequential windows)")
     args = ap.parse_args()
 
     torch.manual_seed(args.seed)
@@ -160,11 +261,23 @@ def main() -> None:
     if args.threads > 0:
         torch.set_num_threads(args.threads)
 
+    # ---------- architecture (a resume always rebuilds the checkpoint) ----------
+    resume_ck = None
+    resume_cfg = None
+    if args.resume:
+        resume_ck = torch.load(args.resume, map_location=device, weights_only=True)
+        resume_cfg = ModelConfig(**resume_ck["cfg"])
+        print(f"resume: {args.resume} -> {resume_cfg.n_layers}L d{resume_cfg.d_model}, "
+              f"ctx {resume_cfg.context_len}")
+    ctx = resume_cfg.context_len if resume_cfg is not None else args.context_len
+
     # ---------- data ----------
-    docs = load_documents()
+    docs = load_documents(args.data_dir or None)
     if not docs:
         raise SystemExit("No corpus documents found — run from the repo root.")
-    train_docs, val_docs = split_docs(docs)
+    train_docs, val_docs = split_docs(
+        docs, val_frac=args.val_frac, seed=args.split_seed
+    )
     train_texts = [t for _, t in train_docs]
     val_texts = [t for _, t in val_docs]
     if args.dialogue_mult > 1:
@@ -172,7 +285,8 @@ def main() -> None:
         # only — val must stay fully held-out (no copies of val docs in train)
         extra = [t for n, t in train_docs if is_dialogue(n)]
         train_texts = train_texts + extra * (args.dialogue_mult - 1)
-    print(f"corpus: {len(docs)} documents ({len(train_texts)} train / {len(val_texts)} val texts)")
+    print(f"corpus: {len(docs)} documents ({len(train_texts)} train / "
+          f"{len(val_texts)} val texts)")
 
     tok_path = REPO / "data" / "tokenizer.json"
     if tok_path.is_file() and not args.fresh_tokenizer:
@@ -188,30 +302,50 @@ def main() -> None:
         tokenizer.save(tok_path)
         print(f"tokenizer: saved {tok_path} (vocab {tokenizer.vocab_size})")
 
-    ctx = 512
-    train_windows = build_token_stream(train_texts, tokenizer, ctx) * args.data_mult
-    val_windows = build_token_stream(val_texts, tokenizer, ctx)
-    train_ds = TokenWindowDataset(train_windows)
-    val_ds = TokenWindowDataset(val_windows)
+    if resume_cfg is not None and resume_cfg.vocab_size != tokenizer.vocab_size:
+        raise SystemExit(
+            f"cannot resume: checkpoint vocab {resume_cfg.vocab_size} != tokenizer "
+            f"vocab {tokenizer.vocab_size} (drop --fresh-tokenizer or retrain "
+            f"with --vocab-size {resume_cfg.vocab_size})"
+        )
+
+    if args.pack_docs:
+        train_windows = build_packed_stream(train_texts, tokenizer, ctx) * args.data_mult
+        val_windows = build_packed_stream(val_texts, tokenizer, ctx)
+        train_ds: Dataset = PackedTokenWindowDataset(train_windows)
+        val_ds: Dataset = PackedTokenWindowDataset(val_windows)
+        print(f"packing: document-aware windows (block-diagonal attention), ctx {ctx}")
+    else:
+        train_windows = build_token_stream(train_texts, tokenizer, ctx) * args.data_mult
+        val_windows = build_token_stream(val_texts, tokenizer, ctx)
+        train_ds = TokenWindowDataset(train_windows)
+        val_ds = TokenWindowDataset(val_windows)
+    if not train_windows:
+        raise SystemExit("no training windows — corpus smaller than one context window")
     train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, drop_last=True)
     val_loader = DataLoader(val_ds, batch_size=args.batch_size)
     print(f"windows: {len(train_ds)} train x{args.data_mult}, {len(val_ds)} val (ctx {ctx})")
 
-    # ---------- model (a resume always rebuilds the checkpoint's architecture) ----------
-    resume_ck = None
-    if args.resume:
-        resume_ck = torch.load(args.resume, map_location=device, weights_only=True)
-        cfg = ModelConfig(**resume_ck["cfg"])
+    # ---------- model ----------
+    if resume_cfg is not None:
+        cfg = resume_cfg
     else:
         cfg = ModelConfig(
             vocab_size=tokenizer.vocab_size, context_len=ctx,
+            n_layers=args.n_layers, d_model=args.d_model, n_heads=args.n_heads,
+            d_ff=args.d_ff, dropout=args.dropout,
             norm_type=args.norm_type, ffn_type=args.ffn_type, pos_type=args.pos_type,
-            tie_embeddings=not args.no_tie_embeddings,
+            rope_theta=args.rope_theta, tie_embeddings=not args.no_tie_embeddings,
+            n_kv_heads=args.kv_heads, attn_impl=args.attn_impl,
         )
     model = FableLM(cfg).to(device)
-    print(f"model: {model.num_params():,} params ({cfg.n_layers}L x d{cfg.d_model} x ff{cfg.d_ff}, "
-          f"{cfg.norm_type}/{cfg.ffn_type}/{cfg.pos_type}, "
-          f"{'tied' if cfg.tie_embeddings else 'untied'} head)")
+    if args.grad_ckpt:
+        model.set_grad_checkpointing(True)
+    print(f"model: {model.num_params():,} params ({cfg.n_layers}L x d{cfg.d_model} x "
+          f"ff{cfg.d_ff}, {cfg.norm_type}/{cfg.ffn_type}/{cfg.pos_type}, "
+          f"kv{cfg.kv_heads}/{cfg.n_heads}, {cfg.attn_impl}, "
+          f"{'tied' if cfg.tie_embeddings else 'untied'} head"
+          f"{', grad-ckpt' if args.grad_ckpt else ''})")
 
     # ---------- optimizer (before resume: the moments are restored into it) ----------
     decay, no_decay = [], []
@@ -258,14 +392,17 @@ def main() -> None:
     use_amp = args.amp and device.type in ("cpu", "cuda")
 
     # ---------- loop ----------
-    print(f"training {args.steps} steps: lr {args.lr}, warmup {args.warmup}, clip {args.clip}")
+    print(f"training {args.steps} steps: lr {args.lr}, warmup {args.warmup}, "
+          f"schedule {args.schedule}, clip {args.clip}, "
+          f"label_smoothing {args.label_smoothing}")
     model.train()
     t0 = time.time()
     step = start_step
     it = iter(train_loader)
     bad_vals = 0
     while step < args.steps:
-        lr = get_lr(step, args.warmup, args.steps, args.lr, args.min_lr_ratio)
+        lr = get_lr(step, args.warmup, args.steps, args.lr, args.min_lr_ratio,
+                    args.schedule, args.wsd_stable_frac)
         for g in opt.param_groups:
             g["lr"] = lr
 
@@ -275,17 +412,22 @@ def main() -> None:
         micro_losses = []
         for _ in range(args.accum):
             try:
-                x, y = next(it)
+                batch = next(it)
             except StopIteration:
                 it = iter(train_loader)
-                x, y = next(it)
+                batch = next(it)
+            x, y = batch[0], batch[1]
+            segments = batch[2] if len(batch) > 2 else None
             x, y = x.to(device), y.to(device)
+            if segments is not None:
+                segments = segments.to(device)
             ctx_mgr = (
                 torch.autocast(device_type=device.type, dtype=torch.bfloat16)
                 if use_amp else nullcontext()
             )
             with ctx_mgr:
-                _, loss = model(x, y)
+                _, loss = model(x, y, segments=segments,
+                                label_smoothing=args.label_smoothing)
             (loss / args.accum).backward()
             micro_losses.append(loss.item())
         train_loss = sum(micro_losses) / len(micro_losses)

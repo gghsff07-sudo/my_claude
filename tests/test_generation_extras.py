@@ -86,6 +86,6 @@ def test_reply_with_no_stop_still_returns_text():
 def test_parse_command_accepts_minp_and_stop():
     assert parse_command("/minp 0.05") == ("minp", "0.05")
     assert parse_command("/stop User:") == ("stop", "User:")
-    assert parse_command("/STOP")[0] == "error"
-    assert "usage" in parse_command("/STOP")[1]
+    # v0.6.0: /stop with no argument clears the stop string (was an error)
+    assert parse_command("/STOP") == ("stop", "")
     assert parse_command("/minp abc")[0] == "error"

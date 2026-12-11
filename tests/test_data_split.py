@@ -1,5 +1,7 @@
 """Tests for the named document split and the dialogue upweighting (v0.2.0)."""
 
+import pytest
+
 from fable_lm.data import is_dialogue, load_documents, split_docs, split_documents
 
 
@@ -41,3 +43,16 @@ def test_dialogue_upweight_does_not_leak_val_into_train():
     n_train_dialogues = sum(1 for n, _ in train_docs if is_dialogue(n))
     assert len(extra) == n_train_dialogues
     assert upweighted_train.count(extra[0]) == dialogue_mult
+
+
+def test_load_documents_extra_dirs(tmp_path):
+    extra = tmp_path / "my_data"
+    extra.mkdir()
+    (extra / "custom.md").write_text("custom corpus document", encoding="utf-8")
+    docs = load_documents([extra])
+    names = [n for n, _ in docs]
+    assert "custom.md" in names
+    assert any(t == "custom corpus document" for _, t in docs)
+    # a typo in --data-dir must fail loudly, not silently train on less data
+    with pytest.raises(FileNotFoundError):
+        load_documents([tmp_path / "does-not-exist"])

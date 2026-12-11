@@ -1,5 +1,107 @@
 # Changelog
 
+## v0.6.0 — training quality, inference switches, hardened server
+
+A backward-compatible upgrade: every default still reproduces the shipped
+3.3M checkpoint exactly (param count, weights and logits are unchanged and
+tested), while the same code can now train with GQA/SDPA, pack documents
+without cross-document attention, choose among four LR schedules, and serve
+the model behind a hardened OpenAI-compatible HTTP API. Full findings and
+verification: `AUDIT-v0.6.0.md`.
+
+### Added
+
+- **Grouped-query attention (`n_kv_heads`)** — LLaMA-2 style: smaller K/V
+  projections, compact KV cache, each KV head shared by `n_heads/n_kv` query
+  heads. `param_count()` is exact for every head count; `--kv-heads` in
+  `fable-train`; the HF wrapper exports `num_key_value_heads` with bit-identical
+  logits.
+- **`attn_impl="sdpa"`** — optional `torch.scaled_dot_product_attention` instead
+  of the hand-written matmul+softmax. Same logits to float tolerance, faster
+  attention; the default stays `eager` for bit-identical old checkpoints.
+  Exposed as `--attn-impl sdpa`.
+- **Document-aware packed training (`--pack-docs`)** — packed windows carry
+  segment ids; `FableLM.forward(..., segments=...)` builds a block-diagonal
+  causal mask and restarts positions at zero for every document (learned or
+  RoPE). `PackedTokenWindowDataset` also masks the loss at every document
+  boundary. This removes the cross-document attention leak of the default
+  sequential-window recipe; the default stays off so old numbers reproduce.
+- **Four LR schedules** — `cosine` (default), `linear`, `constant`, and
+  `wsd` (warmup-stable-decay) via `--schedule` and `--wsd-stable-frac`.
+- **Label smoothing and gradient checkpointing** — `--label-smoothing`,
+  `--grad-ckpt` (recompute blocks in backward: slower, much less activation
+  memory). Both tested for forward/backward parity.
+- **Full architecture on the CLI** — `--n-layers`, `--d-model`, `--n-heads`,
+  `--d-ff`, `--dropout`, `--rope-theta`, `--kv-heads`, `--attn-impl`,
+  `--context-len`. `--resume` rebuilds the checkpoint's architecture and
+  context length and refuses a tokenizer/model vocab mismatch instead of
+  producing out-of-range ids.
+- **Extra corpus directories** — `--data-dir DIR` (repeatable) adds
+  `*.txt`/`*.md` to the corpus without editing the repo; a missing directory
+  raises instead of silently training on less data. Same flag on `fable-eval`.
+- **Typical-p and logit-bias sampling** — `_apply_typical_p` (locally typical
+  sampling), `logit_bias` in `generate_stream`, `--typical-p` in chat,
+  `typical_p`/`logit_bias`/`seed` in the server.
+- **Chat `/load` and fixed `/stop`** — `/save` now writes the system prompt;
+  `/load FILE` restores a saved conversation (old v0.5 files still load);
+  `/stop` with no argument finally clears the stop string as documented;
+  `/typical X` sets typical-p; `--seed` on the chat CLI.
+- **Tokenizer API and cache** — `encode_batch`, `tokenize`, `get_vocab`,
+  `__len__`, a word→ids encode cache, a versioned `save` format, and a clear
+  `ValueError` on unknown decode ids.
+- **Hardened OpenAI-compatible server** — optional bearer auth
+  (`--api-key`/`$FABLE_API_KEY`, health stays open), `--cors`, request-body
+  cap (default 1 MB, 413 response), socket timeout, per-request
+  `--max-tokens` cap, `GET /v1/models/{id}`, `GET /metrics` counters, and
+  streaming usage via `stream_options: {"include_usage": true}`. Unsupported
+  OpenAI fields (`tools`, `n != 1`, `logprobs`, `response_format`, ...) now
+  return 400 instead of being silently ignored.
+- **Eval format metrics** — per-reply empty/`User:`-leak/special-token-leak
+  counters plus aggregate format adherence, leak rate, empty rate, average
+  words, and token accuracy on train/val windows. `--max-new`, `--data-dir`,
+  `--val-frac`, `--split-seed`, `--out` on `fable-eval`.
+- **Untied-head and GQA HF export** — `scripts/convert_to_hf.py` no longer
+  rejects `tie_embeddings=False`; it keeps the real `head.weight` and
+  serializes `num_key_value_heads`, with parity tests for both.
+- `fable_lm.bench` gained argparse (`[checkpoint] --threads --trials --json`).
+
+### Fixed
+
+- Training windows could attend across document boundaries; packing with
+  segment masks is now available (`--pack-docs`) and tested against the
+  standalone-document forward.
+- `--context-len` was hardcoded to 512; resume used the hardcoded value even
+  when the checkpoint had another context length.
+- Chat `/stop` could not be cleared (the help text said it could).
+- `/save` lost the system prompt; `/load` did not exist.
+- `load_model` did not check tokenizer vocab against model vocab, so a wrong
+  tokenizer produced invalid ids at generation time.
+- Server silently ignored unsupported OpenAI parameters, accepted unbounded
+  request bodies, had no auth/CORS/metrics, and always ignored
+  `stream_options.include_usage`.
+- `FableLM.num_params(non_embedding=True)` subtracted only the position table
+  even for an untied head; it now excludes all embedding/output tables.
+- `verify_parity` sampled T=512 even for tiny-context checkpoints; lengths are
+  now clamped to the model context.
+- README test count was stale (147 vs the real 212).
+
+### Measured after the upgrade
+
+| Check | Result |
+| --- | --- |
+| `python -m pytest tests/` | **212 passed** (was 147) |
+| `python -m ruff check .` | clean |
+| Shipped checkpoint restore | `checkpoints/best.pt`, step 399, best val 5.0893 |
+| HF conversion parity (classic checkpoint) | max abs delta logits **0.0** at T = 7, 33, 128, 512 |
+| Eval, shipped model | train loss 4.3757 (ppl 79.50, token acc 0.231); val loss 5.0893 (ppl 162.28, token acc 0.171); format adherence 1.00, leak rate 0.00, empty 0.00 |
+| End-to-end train smoke | 2 steps with `--pack-docs --grad-ckpt --schedule wsd --label-smoothing 0.1 --kv-heads 1 --attn-impl sdpa --data-dir ...` runs and validates |
+| Resume smoke | resumed at step 400 with ctx 512, optimizer state reset (best.pt carries no opt state), one step trains |
+| Server tests | 19 pass: auth, 413, model retrieve, unsupported 400, SSE usage, CORS, metrics, max-token cap, seed reproducibility |
+
+The shipped 3.3M checkpoint is unchanged. No modern checkpoint has been
+trained or shipped in this release — the architecture paths are tested, but a
+new checkpoint remains a data/compute decision.
+
 ## v0.5.0 — modern architecture, training controls, OpenAI-compatible server
 
 A backward-compatible upgrade: every default still reproduces the shipped

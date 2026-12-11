@@ -229,3 +229,22 @@ byte-level vocab covers every byte, so an unk token is unnecessary by design (sa
   dry-run); hosting needs either a PRO subscription or a static Space.
   Gradio 6.3 note: `gr.Chatbot` no longer accepts `type="messages"` — messages
   format is the only format.
+
+## v0.6.0 update (2026-12-12)
+
+- `FableConfig` now carries `num_key_value_heads` (GQA, `null` = `n_heads`) and a
+  real `tie_word_embeddings` flag instead of forcing tied embeddings.
+- `modeling_fable.py` implements GQA (compact K/V projections + cache, repeat
+  each KV head across its query heads) and a separate output head when
+  `tie_word_embeddings=False`.
+- `scripts/convert_to_hf.py` no longer rejects untied checkpoints: it keeps the
+  real `head.weight` in `model.safetensors` and serializes the GQA head count.
+  Parity tests cover untied and GQA export round trips.
+- The local `hf_model/` artifact was rebuilt from `checkpoints/best.pt` with the
+  v0.6 config (`num_key_value_heads: null`, `tie_word_embeddings: true`) and the
+  updated remote-code files. Parity re-verified: **max |Δlogits| = 0.0** at
+  T = 7, 33, 128, 512. The shipped weights are unchanged.
+- Hub upload was **not** repeated: the weights and tokenizer are identical, and
+  the Hub artifact's remote code still works for the tied classic checkpoint.
+  Re-upload with `python scripts/push_to_hub.py --repo-id dev-sandakelum/fable-mini`
+  if you want the v0.6 remote-code files on the Hub.

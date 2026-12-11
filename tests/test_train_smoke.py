@@ -5,8 +5,9 @@ from pathlib import Path
 
 import torch
 
-from fable_lm.data import build_token_stream, load_documents, split_documents
-from fable_lm.tokenizer import ByteBPETokenizer
+from fable_lm.data import build_packed_stream, build_token_stream, load_documents, split_documents
+from fable_lm.tokenizer import SPECIAL_IDS, ByteBPETokenizer
+from fable_lm.train import PackedTokenWindowDataset
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -37,6 +38,34 @@ def test_windows_fixed_length_and_targets():
     from fable_lm.tokenizer import SPECIAL_IDS
 
     assert SPECIAL_IDS["<|pad|>"] not in windows[0]
+
+
+def test_packed_stream_marks_documents_and_pads():
+    tok = _tiny_tokenizer()
+    windows = build_packed_stream(["hello world, hello again", "bye now"], tok, 16)
+    assert windows
+    for w, s in windows:
+        assert len(w) == len(s) == 16
+        assert all(0 <= t < tok.vocab_size for t in w)
+        if w[-1] == SPECIAL_IDS["<|pad|>"]:
+            assert s[-1] == -1
+    # both documents are present, each with its own segment id
+    all_segments = {seg for _, segs in windows for seg in segs if seg >= 0}
+    assert len(all_segments) >= 2
+    assert any(SPECIAL_IDS["<|doc|>"] in w for w, _ in windows)
+
+
+def test_packed_dataset_masks_document_boundary_targets():
+    window = [1, 2, 3, 4, 5, 6]
+    segments = [0, 0, 0, 1, 1, 1]
+    x, y, seg = PackedTokenWindowDataset([(window, segments)])[0]
+    assert x.tolist() == window and seg.tolist() == segments
+    # within-document targets shift normally
+    assert y[0].item() == 2 and y[3].item() == 5
+    # the last token of doc 0 must not learn to predict doc 1's first token
+    assert y[2].item() == -100
+    # and the window end is unsupervised
+    assert y[-1].item() == -100
 
 
 def test_lr_schedule_shape():

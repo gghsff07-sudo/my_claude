@@ -6,11 +6,14 @@ observable design and behavior of "Claude Fable 5.2", scaled down to run on
 faithful, well-documented miniature.** See `research/system-card.md` for the
 model's honest capability summary.
 
-**v0.5.0** adds opt-in modern architecture switches (RMSNorm, SwiGLU, RoPE,
-untied output head, working dropout), training controls (gradient accumulation,
-bf16 autocast, device/thread flags), min-p and stop-string sampling, and a
-dependency-free OpenAI-compatible local server. Every default is unchanged, so
-the shipped 3.3M checkpoint still loads and behaves identically.
+**v0.6.0** adds grouped-query attention (GQA), optional `sdpa` attention,
+document-aware packed training (no cross-document attention), four LR
+schedules, label smoothing, gradient checkpointing, the full architecture on
+the `fable-train` command line, typical-p and logit-bias sampling, a hardened
+OpenAI-compatible server (bearer auth, CORS, body cap, metrics, usage
+streaming), format-adherence eval metrics, and untied-head/GQA support in the
+Hugging Face export. Every default is unchanged, so the shipped 3.3M
+checkpoint still loads and behaves identically (212 tests).
 
 ## What's here
 
@@ -19,16 +22,16 @@ the shipped 3.3M checkpoint still loads and behaves identically.
 | Research notes (Fable 5.1 doc analysis, 5.2 assumptions, system card) | `research/` |
 | Behavior study (what to imitate, ranked by fidelity) | `STUDY.md` |
 | Design (architecture, trait→implementation map, assumptions) | `DESIGN.md` |
-| Byte-level BPE tokenizer (from scratch) | `fable_lm/tokenizer.py` |
-| Decoder-only transformer (from scratch, configurable; RMSNorm/SwiGLU/RoPE/untied head optional) | `fable_lm/model.py` |
-| Corpus builder + dataset | `fable_lm/data.py` |
-| Training loop (warmup+cosine LR, clipping, checkpoints, CSV logs, early stop) | `fable_lm/train.py` |
-| Chat CLI (temperature, top-p, top-k, min-p, stop strings, system prompt) | `fable_lm/chat.py` |
-| OpenAI-compatible local server (chat + completions, SSE streaming) | `fable_lm/serve.py` |
-| Evaluation (loss, perplexity, samples) | `fable_lm/eval.py` → `EVAL.md` |
+| Byte-level BPE tokenizer (from scratch, batch/tokenize/vocab API) | `fable_lm/tokenizer.py` |
+| Decoder-only transformer (RMSNorm/SwiGLU/RoPE/GQA/SDPA/untied head optional) | `fable_lm/model.py` |
+| Corpus builder, extra data dirs, document-aware packed windows | `fable_lm/data.py` |
+| Training loop (4 schedules, grad accumulation, bf16, grad checkpointing, packing, label smoothing) | `fable_lm/train.py` |
+| Chat CLI (temperature, top-p, top-k, min-p, typical-p, stop strings, `/save`/`/load`) | `fable_lm/chat.py` |
+| OpenAI-compatible local server (auth, CORS, SSE usage, metrics) | `fable_lm/serve.py` |
+| Evaluation (loss, ppl, token accuracy, diversity, format adherence) | `fable_lm/eval.py` → `EVAL.md` |
 | Synthetic Fable-style dialogues (training data) | `data/dialogues/` |
 | Shipped checkpoint (fp16, ~7.6 MB) | `models/fable-mini-final.pt` |
-| Tests (147: tokenizer, model, modern architecture, data, training, generation, KV cache, chat commands, server, demo utils, HF compat, scale ladder) | `tests/` |
+| Tests (212: tokenizer, model, GQA/SDPA, packing, data, training, generation, chat, server, HF compat, scale ladder) | `tests/` |
 | HF wrapper (config, modeling — self-contained remote code) | `hf_fable/` |
 | HF conversion scripts (weights, tokenizer, upload, Space) | `scripts/` |
 | HF-format model folder (Hub artifact) | `hf_model/` (weights gitignored) |
@@ -36,13 +39,14 @@ the shipped 3.3M checkpoint still loads and behaves identically.
 | Gradio demo (Hub id or local path, streaming) | `app.py` + `space/README.md` |
 | Colab notebook (load via transformers) | `notebooks/fable_mini_colab.ipynb` |
 | Packaging (entry points, extras), license, CI, changelog | `pyproject.toml`, `LICENSE`, `.github/`, `CHANGELOG.md`, `Makefile` |
+| Audit reports (findings + verification) | `AUDIT.md` (v0.5.0), `AUDIT-v0.6.0.md` |
 
 ## Setup
 
 ```bash
 python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
 python -m pip install -e ".[hf,dev]"   # or: make setup
-python -m pytest tests/ -q             # 147 tests
+python -m pytest tests/ -q             # 212 tests
 ```
 
 Installing is optional (everything also runs as `python -m fable_lm.*` from the
@@ -63,35 +67,45 @@ python -m fable_lm.train --steps 600 --run-name run1
 # leak-free: extra dialogue copies come from the train split only
 python -m fable_lm.train --steps 800 --run-name run3 --dialogue-mult 6 --data-mult 2 --fresh-tokenizer
 
-# chat (streaming REPL with /temp, /topp, /topk, /maxnew, /seed, /system, /reset, /save, /help, /quit)
+# train a modern variant, packed documents, and memory-saving checkpointing
+python -m fable_lm.train --steps 600 --run-name modern1 \
+    --norm-type rmsnorm --ffn-type swiglu --pos-type rope \
+    --kv-heads 2 --attn-impl sdpa --pack-docs --grad-ckpt \
+    --schedule wsd --label-smoothing 0.05 --accum 4 --amp
+
+# the full architecture is on the CLI (all optional)
+python -m fable_lm.train --n-layers 6 --d-model 384 --n-heads 6 --d-ff 1536 \
+    --context-len 512 --dropout 0.05 --rope-theta 500000
+
+# add your own corpus without editing the repo (repeatable)
+python -m fable_lm.train --data-dir ~/notes --data-dir ~/drafts
+
+# chat (streaming REPL: /temp, /topp, /topk, /minp, /typical, /maxnew,
+# /seed, /system, /stop, /save, /load, /reset, /help, /quit)
 python -m fable_lm.chat
 
-# single shot (top-k available on the CLI too)
-python -m fable_lm.chat --prompt "hello" --temperature 0.3 --top-k 40
+# single shot
+python -m fable_lm.chat --prompt "hello" --temperature 0.3 --top-k 40 --typical-p 0.9
 
-# OpenAI-compatible local server (stdlib only, no extra dependencies)
+# OpenAI-compatible local server (stdlib only)
 python -m fable_lm.serve --port 8000
+python -m fable_lm.serve --cors --api-key secret --max-tokens 256
 curl -s localhost:8000/v1/models
 curl -s -X POST localhost:8000/v1/chat/completions \
-  -H 'Content-Type: application/json' \
+  -H 'Content-Type: application/json' -H 'Authorization: Bearer secret' \
   -d '{"messages":[{"role":"user","content":"hi"}],"max_tokens":32}'
 
-# train with the modern architecture switches (any subset; defaults are classic)
-python -m fable_lm.train --steps 600 --run-name rmsnorm-swiglu-rope \
-    --norm-type rmsnorm --ffn-type swiglu --pos-type rope --accum 4 --amp
-
-# evaluate (any checkpoint)
+# evaluate any checkpoint
 python -m fable_lm.eval --checkpoint models/fable-mini-final.pt
 
 # generation-speed benchmark
-python -m fable_lm.bench
+python -m fable_lm.bench --json
 
 # 30B scale-up automation: plan the whole ladder, train every rung that fits
 python -m fable_lm.scale --target 30b            # trains until the hardware ceiling
 python -m fable_lm.scale --target 30b --dry-run  # plan only — safe for 30B itself
 python -m fable_lm.scale --target 30b --safety 0.85        # squeeze: biggest trainable rungs
 python -m fable_lm.scale --target 30b --only 99m --steps 120 --save-ckpt
-                                                     # one rung, real budget, weights saved
 
 # the 30B construction attempt, for the record (dies at layer 2/49 here)
 python -m fable_lm.attempt        # results/attempt_30b.json
@@ -102,6 +116,27 @@ other path (e.g. `models/fable-mini-final.pt`, the shipped fp16 copy).
 Generation is KV-cached (one single-token forward per token, 3-5× faster than
 re-running the context each step) and tokens stream to the terminal as they
 are sampled (`--no-stream` restores the batch print).
+
+### Document-aware packing (v0.6.0)
+
+Default training windows are cut from a concatenated stream, so a window can
+contain the end of document A and the start of document B, and attention can
+read across that boundary. `--pack-docs` switches to packed windows that carry
+segment ids: attention becomes block-diagonal, positions restart at zero for
+every document, and the loss at every document boundary is masked. It is
+opt-in so the shipped recipe and all old numbers stay reproducible; for new
+training it is the recommended setting.
+
+### Serving hardening (v0.6.0)
+
+The server is a local, single-user demo, but it is no longer naive: bearer
+auth (`--api-key` / `$FABLE_API_KEY`, health stays open), CORS (`--cors`), a
+request-body cap (`--max-body-mb`, default 1 MB), a socket timeout, a
+per-request generation cap (`--max-tokens`), `/metrics` counters, model
+retrieval (`/v1/models/{id}`), and streaming usage
+(`stream_options: {"include_usage": true}`). Unsupported OpenAI parameters
+(`tools`, `n != 1`, `logprobs`, `response_format`, ...) return 400 instead of
+being silently ignored.
 
 ## Scaling to 30B (and the honest hardware math)
 
@@ -127,7 +162,6 @@ this machine: the child process is SIGKILLed by the OOM killer during layer
 plannable (`--dry-run`, never instantiated) but not trainable here. The
 shipped model in `models/` is unchanged by all of this; the ladder is a
 capability, not a new artifact.
-
 
 ## Hugging Face
 
@@ -161,6 +195,9 @@ print(tok.decode(out[0][enc.input_ids.shape[1]:]))
   on the same weights (max |Δ| = 0.0, fp32, T ∈ {7, 33, 128, 512}); tokenizer
   ids identical on 40/40 corpus + edge-case texts; chat template renders
   exactly `fable_lm`'s prompt format (`<system>…</system>` + `User:`/`Assistant:` turns).
+- **v0.6.0**: the wrapper also supports untied heads (`tie_word_embeddings: false`)
+  and grouped-query attention (`num_key_value_heads`); parity tests cover both,
+  and `scripts/convert_to_hf.py` exports them instead of rejecting.
 - **`generate()`** supports `temperature`, `top_p`, `top_k`, `max_new_tokens`,
   `repetition_penalty` with a `DynamicCache` KV cache; greedy `generate()` equals
   manual cached argmax stepping (tested).
@@ -218,14 +255,19 @@ Shipped config: vocab 2048 (byte-level BPE, 1789 merges), context 512,
 4 layers, d_model 256, 4 heads, d_ff 768 — **3,285,504 parameters**.
 
 `ModelConfig` also accepts opt-in modern switches — `norm_type="rmsnorm"`,
-`ffn_type="swiglu"`, `pos_type="rope"`, `tie_embeddings=False`, `dropout>0` —
-and `param_count()` stays exact for every combination (tested against real
+`ffn_type="swiglu"`, `pos_type="rope"`, `tie_embeddings=False`, `dropout>0`,
+`n_kv_heads` (grouped-query attention) and `attn_impl="sdpa"` — and
+`param_count()` stays exact for every combination (tested against real
 instantiation). The defaults reproduce the shipped architecture exactly, so old
 checkpoints load unchanged; `fable_lm.train` exposes them as `--norm-type`,
-`--ffn-type`, `--pos-type` and `--no-tie-embeddings`.
+`--ffn-type`, `--pos-type`, `--no-tie-embeddings`, `--kv-heads`, `--attn-impl`
+and the size flags (`--n-layers`, `--d-model`, `--n-heads`, `--d-ff`,
+`--context-len`).
 
 Trained with AdamW (lr 3e-4, wd 0.1 on matrices), 100-step linear warmup,
-cosine decay to 10%, gradient-norm clip 1.0, batch 8×512 tokens.
+cosine decay to 10% (or `linear`, `constant`, `wsd` via `--schedule`), gradient-norm
+clip 1.0, batch 8×512 tokens, gradient accumulation and optional bf16/gradient
+checkpointing.
 
 Generation uses a from-scratch KV cache (`FableKVCache`): prefill the prompt,
 then one single-token forward per sampled token — greedy cached output is
@@ -235,7 +277,7 @@ verified identical to the uncached path, and CPU generation is 3-5× faster
 ## Known limitations
 
 - **Tiny corpus, memorization**: trained on ~0.5 MB of repo text; run3's
-  train/val gap (4.36 vs 5.09) is narrower than run2's (3.62 vs 4.16) — more
+  train/val gap (4.38 vs 5.09) is narrower than run2's (3.62 vs 4.16) — more
   data and the leak-free split mean less memorization, but the model still
   mostly fits register, not language. Samples remain in-corpus word soup.
 - **No real capabilities**: no reliable QA, reasoning, tool use, or memory.
@@ -247,17 +289,21 @@ verified identical to the uncached path, and CPU generation is 3-5× faster
 - **Context**: 512 tokens; longer conversations are cropped from the left.
 - **Speed**: ~4.2k tokens/s training throughput on 2 CPUs; generation
   ~330-455 tok/s (KV-cached; see `scripts/bench_generation.py`).
+- **Packing is opt-in**: the default training recipe is byte-identical to
+  v0.3.0, including its cross-document attention; use `--pack-docs` for new
+  training.
 
 ## Next steps
 
-- Even more (and more diverse) dialogue data — the v0.3.0 doubling moved the
+- Train and ship a modern checkpoint (RMSNorm/SwiGLU/RoPE/GQA) with
+  `--pack-docs` once a larger corpus exists; the code path is tested end to end
+  but no such checkpoint has been shipped yet.
+- More (and more diverse) dialogue data — the v0.3.0 doubling moved the
   honest val number from 4.16 (leaked) to 5.09 (clean) without breaking the
   register, so data remains the highest-leverage lever.
 - A second model trained *without* the system-prompt document, to separate
   "XML-soup register" from "chat register".
-- Eval: a small held-out prompt set scored by format adherence rather than
-  eyeballing (distinct-1/2/3 diversity is measured since v0.2.0).
-- Try weight tying off / d_ff 1024 at 6 layers if RAM allows.
+- Batched server inference (today one generation runs at a time behind a lock).
 
 ## Provenance and honesty
 

@@ -34,11 +34,12 @@ from hf_fable import FableConfig, FableLMHeadModel  # noqa: E402
 
 
 def build_config(ck_cfg: dict) -> FableConfig:
-    if not ck_cfg.get("tie_embeddings", True):
-        raise SystemExit(
-            "HF export supports tied embeddings only "
-            "(tie_embeddings=False checkpoints need a separate output head)"
-        )
+    """Map a fable_lm ModelConfig dict onto the HF config names.
+
+    v0.6.0 supports untied heads and grouped-query attention; a checkpoint
+    trained with n_kv_heads < n_heads exports with the same compact KV
+    projections and the same logits (parity-checked by verify_parity).
+    """
     return FableConfig(
         vocab_size=ck_cfg["vocab_size"],
         max_position_embeddings=ck_cfg["context_len"],
@@ -51,6 +52,8 @@ def build_config(ck_cfg: dict) -> FableConfig:
         ffn_type=ck_cfg.get("ffn_type", "gelu"),
         pos_type=ck_cfg.get("pos_type", "learned"),
         rope_theta=ck_cfg.get("rope_theta", 10000.0),
+        num_key_value_heads=ck_cfg.get("n_kv_heads"),
+        tie_word_embeddings=ck_cfg.get("tie_embeddings", True),
         # auto_map -> works on the Hub with trust_remote_code=True
         auto_map={
             "AutoConfig": "configuration_fable.FableConfig",
@@ -62,13 +65,17 @@ def build_config(ck_cfg: dict) -> FableConfig:
 def convert(checkpoint: Path, out_dir: Path, fp16: bool, tokenizer_dir: Path | None) -> None:
     ck = torch.load(checkpoint, map_location="cpu", weights_only=True)
     cfg_d = ck["cfg"]
+    tied = cfg_d.get("tie_embeddings", True)
     print(f"checkpoint: {checkpoint} (step {ck.get('step')}, best_val {ck.get('best_val'):.4f})")
     print(f"cfg: {cfg_d}")
 
     model = FableLMHeadModel(build_config(cfg_d))
     missing, unexpected = model.load_state_dict(ck["model"], strict=False)
     assert unexpected == [], f"unexpected keys: {unexpected}"
-    assert set(missing) <= {"head.weight"}, f"missing keys: {missing}"  # tied
+    # tied checkpoints may omit head.weight (it shares storage with tok_emb);
+    # untied checkpoints carry it and must not report it missing
+    allowed_missing = {"head.weight"} if tied else set()
+    assert set(missing) <= allowed_missing, f"missing keys: {missing}"
     model.eval()
 
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -78,8 +85,11 @@ def convert(checkpoint: Path, out_dir: Path, fp16: bool, tokenizer_dir: Path | N
 
     # 2) model.safetensors — drop the tied head.weight (it shares storage
     #    with tok_emb.weight; safetensors forbids shared tensors and
-    #    from_pretrained re-ties on load)
-    sd = {k: v for k, v in model.state_dict().items() if k != "head.weight"}
+    #    from_pretrained re-ties on load). An untied head is a real tensor and
+    #    must be kept.
+    sd = dict(model.state_dict())
+    if tied:
+        sd.pop("head.weight", None)
     if fp16:
         sd = {k: v.to(torch.float16) for k, v in sd.items()}
     save_file(sd, out_dir / "model.safetensors", metadata={"format": "pt"})
@@ -130,7 +140,7 @@ def verify_parity(checkpoint: Path, out_dir: Path, n_samples: int = 4) -> float:
     max_diff = 0.0
     V = orig.cfg.vocab_size
     for i in range(n_samples):
-        T = [7, 33, 128, 512][i % 4]
+        T = min([7, 33, 128, 512][i % 4], orig.cfg.context_len)
         ids = torch.randint(0, V, (2, T))
         lo, _ = orig(ids)
         lh = hf(input_ids=ids).logits

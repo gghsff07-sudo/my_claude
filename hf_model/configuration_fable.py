@@ -10,6 +10,8 @@ verbatim into the Hub repo, where only the files next to `config.json` exist.
 
 from __future__ import annotations
 
+from typing import Optional
+
 from transformers import PretrainedConfig
 
 
@@ -29,6 +31,8 @@ class FableConfig(PretrainedConfig):
         ffn_type: str = "gelu",         # "gelu" | "swiglu"
         pos_type: str = "learned",      # "learned" | "rope"
         rope_theta: float = 10000.0,
+        num_key_value_heads: Optional[int] = None,  # GQA; None = num_attention_heads
+        tie_word_embeddings: bool = True,
         pad_token_id: int = 256,   # <|pad|>
         bos_token_id: int = 258,   # <|doc|> doubles as BOS (document separator)
         eos_token_id: int = 257,   # <|eos|>
@@ -46,12 +50,12 @@ class FableConfig(PretrainedConfig):
         self.ffn_type = ffn_type
         self.pos_type = pos_type
         self.rope_theta = rope_theta
-        # token embeddings are tied into the LM head (FableLM: head.weight = tok_emb.weight)
-        self.tie_word_embeddings = True
+        self.num_key_value_heads = num_key_value_heads
         super().__init__(
             pad_token_id=pad_token_id,
             bos_token_id=bos_token_id,
             eos_token_id=eos_token_id,
+            tie_word_embeddings=tie_word_embeddings,
             **kwargs,
         )
 
@@ -74,6 +78,10 @@ class FableConfig(PretrainedConfig):
     @property
     def n_heads(self) -> int:
         return self.num_attention_heads
+
+    @property
+    def n_kv_heads(self) -> int:
+        return self.num_key_value_heads or self.num_attention_heads
 
     @property
     def d_ff(self) -> int:

@@ -4,9 +4,9 @@ REPL:   python -m fable_lm.chat
 Single: python -m fable_lm.chat --prompt "hello"
 
 Tokens stream to the terminal as they are sampled (--no-stream to disable).
-Commands: /help, /temp X, /topp X, /topk N, /maxnew N, /seed N, /system TEXT,
-/reset, /save FILE, /quit. Malformed commands print a usage hint instead of
-crashing.
+Commands: /help, /temp X, /topp X, /topk N, /minp X, /typical X, /maxnew N,
+/seed N, /system TEXT, /stop [TEXT], /save FILE, /load FILE, /reset, /quit.
+Malformed commands print a usage hint instead of crashing.
 """
 
 from __future__ import annotations
@@ -38,11 +38,13 @@ USAGE = {
     "topp": "/topp X      set top-p (e.g. 0.9)",
     "topk": "/topk N      set top-k (e.g. 50, 0 disables)",
     "minp": "/minp X      set min-p (e.g. 0.05, 0 disables)",
+    "typical": "/typical X  set typical-p (e.g. 0.9, 0 disables)",
     "maxnew": "/maxnew N    set max new tokens per reply (e.g. 128)",
     "seed": "/seed N      set the sampling seed",
     "system": "/system TEXT set the system prompt",
-    "stop": "/stop TEXT   set a stop string (empty clears it)",
+    "stop": "/stop TEXT   set a stop string (no argument clears it)",
     "save": "/save FILE   save the conversation so far",
+    "load": "/load FILE   load a saved conversation",
     "reset": "/reset      clear the conversation history",
     "quit": "/quit       leave the chat",
 }
@@ -94,6 +96,48 @@ def load_tokenizer_for(ck: dict, ckpt_path: Path) -> ByteBPETokenizer:
     )
 
 
+def save_conversation(path: str | Path, system: str, history: list[tuple[str, str]]) -> None:
+    """Write system prompt + turns to a small text file.
+
+    Format: an optional `system: ...` first line, then `user: ...` /
+    `assistant: ...` lines. Old files (v0.5.0 `/save`, no system line) still
+    load because the reader accepts both cases and capitalized role names.
+    """
+    p = Path(path).expanduser()
+    if p.parent and not p.parent.exists():
+        p.parent.mkdir(parents=True, exist_ok=True)
+    lines: list[str] = []
+    if system:
+        lines.append(f"system: {system}")
+    for role, text in history:
+        lines.append(f"{role}: {text}")
+    p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def load_conversation(path: str | Path) -> tuple[str, list[tuple[str, str]]]:
+    """Read a saved conversation. Returns (system, history); raises
+    FileNotFoundError/SystemExit with a clear message for a malformed file."""
+    p = Path(path).expanduser()
+    if not p.is_file():
+        raise FileNotFoundError(f"no saved conversation at {p}")
+    system = ""
+    history: list[tuple[str, str]] = []
+    for line in p.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        low = line.lower()
+        if low.startswith("system:"):
+            system = line[len("system:"):].strip()
+            continue
+        for role in ("user", "assistant"):
+            if low.startswith(role + ":"):
+                history.append((role, line[len(role) + 1:].strip()))
+                break
+        else:
+            raise SystemExit(f"{p}: unrecognized line {line!r} (expected system/user/assistant)")
+    return system, history
+
+
 def load_model(ckpt_path: Path | str | None = None):
     ckpt_path = Path(ckpt_path) if ckpt_path else REPO / "checkpoints" / "best.pt"
     if not ckpt_path.is_file():
@@ -103,6 +147,11 @@ def load_model(ckpt_path: Path | str | None = None):
     ck = torch.load(ckpt_path, map_location="cpu", weights_only=True)
     tok = load_tokenizer_for(ck, ckpt_path)
     cfg = ModelConfig(**ck["cfg"])
+    if tok.vocab_size != cfg.vocab_size:
+        raise SystemExit(
+            f"tokenizer vocab {tok.vocab_size} != model vocab {cfg.vocab_size} "
+            f"({ckpt_path}); a wrong tokenizer would produce invalid token ids"
+        )
     model = FableLM(cfg)
     model.load_state_dict(ck["model"])
     model.eval()
@@ -133,7 +182,8 @@ def chat_prompt_ids(model, tok, history, user_text, system, max_new):
 
 
 def reply(model, tok, history, user_text, system, temperature, top_p, max_new,
-          top_k: int = 50, min_p: float = 0.0, stop: tuple[str, ...] = ("User:",)):
+          top_k: int = 50, min_p: float = 0.0, stop: tuple[str, ...] = ("User:",),
+          typical_p: float = 0.0):
     """Generate one assistant turn, stopping early on eos or any stop string."""
     idx = _prompt_ids(model, tok, history, user_text, system, max_new)
     new_ids: list[int] = []
@@ -145,6 +195,7 @@ def reply(model, tok, history, user_text, system, temperature, top_p, max_new,
         top_p=top_p,
         top_k=top_k,
         min_p=min_p,
+        typical_p=typical_p,
         eos_ids=(SPECIAL_IDS["<|eos|>"],),
     ):
         new_ids.append(int(nxt[0, 0]))
@@ -154,7 +205,8 @@ def reply(model, tok, history, user_text, system, temperature, top_p, max_new,
 
 
 def reply_stream(model, tok, history, user_text, system, temperature, top_p, max_new,
-                 top_k: int = 50, min_p: float = 0.0, stop: tuple[str, ...] = ("User:",)):
+                 top_k: int = 50, min_p: float = 0.0, stop: tuple[str, ...] = ("User:",),
+                 typical_p: float = 0.0):
     """Generator yielding text deltas as tokens are sampled; the return value
     (StopIteration.value) is the final cleaned assistant text, as reply().
 
@@ -173,6 +225,7 @@ def reply_stream(model, tok, history, user_text, system, temperature, top_p, max
         top_p=top_p,
         top_k=top_k,
         min_p=min_p,
+        typical_p=typical_p,
         eos_ids=(SPECIAL_IDS["<|eos|>"],),
     ):
         new_ids.append(int(nxt[0, 0]))
@@ -205,10 +258,14 @@ def parse_command(line: str) -> tuple[str, str] | None:
     arg = parts[1].strip() if len(parts) > 1 else ""
     if name in ("help", "reset", "quit"):
         return name, ""
-    if name in ("temp", "topp", "topk", "minp", "maxnew", "seed", "system", "save", "stop"):
+    # /stop with no argument is the documented way to clear the stop string
+    if name == "stop" and not arg:
+        return name, ""
+    if name in ("temp", "topp", "topk", "minp", "typical", "maxnew", "seed",
+                "system", "save", "load", "stop"):
         if not arg:
             return "error", f"usage: {USAGE[name]}"
-        if name in ("temp", "topp", "minp") and _to_float(arg) is None:
+        if name in ("temp", "topp", "minp", "typical") and _to_float(arg) is None:
             return "error", f"usage: {USAGE[name]} (a number, e.g. 0.8)"
         if name in ("topk", "maxnew", "seed") and _to_int(arg) is None:
             return "error", f"usage: {USAGE[name]} (an integer)"
@@ -289,6 +346,14 @@ def _run_repl(model, tok, args, system, history) -> None:
                 args.min_p = value
                 print(f"min_p = {args.min_p}")
                 continue
+            if name == "typical":
+                value = _to_float(arg)
+                if not 0 <= value <= 1:
+                    print("typical_p must be in [0, 1] (0 disables)")
+                    continue
+                args.typical_p = value
+                print(f"typical_p = {args.typical_p}")
+                continue
             if name == "maxnew":
                 n = _to_int(arg)
                 if n < 1:
@@ -310,13 +375,16 @@ def _run_repl(model, tok, args, system, history) -> None:
                 print(f"stop string = {arg!r}" if arg else "stop string cleared")
                 continue
             if name == "save":
-                p = Path(arg).expanduser()
-                # absolute paths need their parents created too (v0.5.0 fix:
-                # the old branch only made dirs for relative paths)
-                if p.parent and not p.parent.exists():
-                    p.parent.mkdir(parents=True, exist_ok=True)
-                p.write_text("\n\n".join(f"{r.capitalize()}: {t}" for r, t in history))
-                print(f"saved to {p}")
+                save_conversation(arg, system, history)
+                print(f"saved to {Path(arg).expanduser()}")
+                continue
+            if name == "load":
+                try:
+                    system, history = load_conversation(arg)
+                except (FileNotFoundError, SystemExit) as e:
+                    print(e)
+                else:
+                    print(f"loaded {len(history)} turns from {Path(arg).expanduser()}")
                 continue
 
         print("Assistant:", end=" ", flush=True)
@@ -324,12 +392,14 @@ def _run_repl(model, tok, args, system, history) -> None:
         if args.no_stream:
             text = reply(model, tok, history, user, system,
                          args.temperature, args.top_p, args.max_new,
-                         top_k=args.top_k, min_p=args.min_p, stop=stop)
+                         top_k=args.top_k, min_p=args.min_p, stop=stop,
+                         typical_p=args.typical_p)
             print(text)
         else:
             gen = reply_stream(model, tok, history, user, system,
                                args.temperature, args.top_p, args.max_new,
-                               top_k=args.top_k, min_p=args.min_p, stop=stop)
+                               top_k=args.top_k, min_p=args.min_p, stop=stop,
+                               typical_p=args.typical_p)
             while True:
                 try:
                     delta = next(gen)
@@ -352,14 +422,17 @@ def main() -> None:
                     help="top-k sampling (0 disables)")
     ap.add_argument("--min-p", type=float, default=0.0,
                     help="min-p sampling: keep tokens with p >= min_p * max_p (0 disables)")
+    ap.add_argument("--typical-p", type=float, default=0.0,
+                    help="locally typical sampling (0 disables)")
     ap.add_argument("--stop", type=str, default="User:",
                     help="stop string that ends a reply (empty string disables)")
     ap.add_argument("--max-new", type=int, default=128)
     ap.add_argument("--no-stream", action="store_true", help="print the reply only when finished")
+    ap.add_argument("--seed", type=int, default=42, help="sampling seed")
     ap.add_argument("--checkpoint", type=str, default="")
     args = ap.parse_args()
 
-    torch.manual_seed(42)
+    torch.manual_seed(args.seed)
     model, tok = load_model(args.checkpoint or None)
     history: list[tuple[str, str]] = []
     system = args.system
@@ -368,7 +441,7 @@ def main() -> None:
         stop = (args.stop,) if args.stop else ()
         print(reply(model, tok, history, args.prompt, system,
                     args.temperature, args.top_p, args.max_new, top_k=args.top_k,
-                    min_p=args.min_p, stop=stop))
+                    min_p=args.min_p, stop=stop, typical_p=args.typical_p))
         return
 
     _run_repl(model, tok, args, system, history)

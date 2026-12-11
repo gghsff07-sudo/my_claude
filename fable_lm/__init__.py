@@ -3,4 +3,4 @@
 See DESIGN.md for the full design and research/ for the source analysis.
 """
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"

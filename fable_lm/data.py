@@ -26,8 +26,14 @@ CORPUS_FILES = [
 ]
 
 
-def load_documents() -> list[tuple[str, str]]:
-    """Return [(name, text)] for every corpus file that exists."""
+def load_documents(extra_dirs: list[str | Path] | None = None) -> list[tuple[str, str]]:
+    """Return [(name, text)] for every corpus file that exists.
+
+    `extra_dirs` (v0.6.0) adds every *.txt / *.md under the given directories
+    to the corpus, so a user can train on their own text without editing the
+    source. Missing directories raise FileNotFoundError: a typo in --data-dir
+    must not silently train on the repo text only.
+    """
     docs: list[tuple[str, str]] = []
     for path in CORPUS_FILES:
         if path.is_file():
@@ -35,6 +41,12 @@ def load_documents() -> list[tuple[str, str]]:
     dialogues_dir = REPO / "data" / "dialogues"
     if dialogues_dir.is_dir():
         for path in sorted(dialogues_dir.glob("*.txt")):
+            docs.append((path.name, path.read_text(encoding="utf-8")))
+    for extra in extra_dirs or []:
+        folder = Path(extra)
+        if not folder.is_dir():
+            raise FileNotFoundError(f"extra data directory not found: {folder}")
+        for path in sorted(list(folder.glob("*.txt")) + list(folder.glob("*.md"))):
             docs.append((path.name, path.read_text(encoding="utf-8")))
     return docs
 
@@ -92,4 +104,42 @@ def build_token_stream(
         if len(window) < context_len:
             window = window + [pad] * (context_len - len(window))
         windows.append(window)
+    return windows
+
+
+def build_packed_stream(
+    texts: list[str], tokenizer, context_len: int
+) -> list[tuple[list[int], list[int]]]:
+    """Document-aware packed windows: [(token_window, segment_ids)].
+
+    Every document is encoded with a trailing <|doc|> and tagged with its own
+    segment id. Windows are then cut from the concatenated stream; a window can
+    hold several documents (and a long document can span several windows).
+
+    The segment ids are what makes packing safe: pass them to FableLM.forward
+    (segments=...) and attention is restricted to the same document, while
+    positions restart at zero for every document. Without that mask, the first
+    tokens of document B could read the tail of document A in the same window.
+
+    The final window is padded with <|pad|> and given segment id -1. A dataset
+    must also mask the target at every document boundary (the last token of a
+    document must not be trained to predict the first token of the next one).
+    """
+    ids: list[int] = []
+    segs: list[int] = []
+    doc = SPECIAL_IDS["<|doc|>"]
+    for segment_id, text in enumerate(texts):
+        doc_ids = tokenizer.encode(text) + [doc]
+        ids.extend(doc_ids)
+        segs.extend([segment_id] * len(doc_ids))
+    pad = SPECIAL_IDS["<|pad|>"]
+    windows: list[tuple[list[int], list[int]]] = []
+    for start in range(0, len(ids), context_len):
+        window = ids[start : start + context_len]
+        segment = segs[start : start + context_len]
+        n_pad = context_len - len(window)
+        if n_pad:
+            window = window + [pad] * n_pad
+            segment = segment + [-1] * n_pad
+        windows.append((window, segment))
     return windows
