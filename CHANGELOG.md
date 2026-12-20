@@ -1,5 +1,33 @@
 # Changelog
 
+## v0.7.0 — batched generation and corpus inspection
+
+A small, backward-compatible follow-up to v0.6.0. The shipped checkpoint,
+default architecture and every existing API are unchanged; the new pieces are
+additive.
+
+### Added
+
+- **`generate_batch()`** — batched sampling for equal-length prompts. Each row
+  keeps its own repetition counts and stops independently on eos; finished rows
+  are padded after their eos token. Greedy rows match single-sequence
+  `generate()` exactly (tested), so evaluation and multi-sample generation can
+  share one batched forward instead of looping over single prompts.
+- **`dedupe_documents()`** — drops later documents with exactly duplicate text,
+  keeping the first name. This matters when `--data-dir` points at overlapping
+  folders and copies would silently upweight a document.
+- **`corpus_stats()` + `python -m fable_lm.data --stats`** — document count,
+  dialogue count, bytes, duplicate texts, longest document, and (with
+  `--tokenizer`) total/average/longest token counts. `--json` emits machine-
+  readable output; `--data-dir` is repeatable like the training flag.
+- 6 new tests (218 total): batched greedy parity, independent eos stopping,
+  empty-prompt rejection, dedupe, and corpus stats with/without a tokenizer.
+
+### Fixed
+
+- Batch generation keeps its internal pad filler inside the embedding table, so
+  tiny test vocabularies (vocab < 256) no longer index out of range.
+
 ## v0.6.0 — training quality, inference switches, hardened server
 
 A backward-compatible upgrade: every default still reproduces the shipped

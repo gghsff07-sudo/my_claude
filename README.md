@@ -6,14 +6,14 @@ observable design and behavior of "Claude Fable 5.2", scaled down to run on
 faithful, well-documented miniature.** See `research/system-card.md` for the
 model's honest capability summary.
 
-**v0.6.0** adds grouped-query attention (GQA), optional `sdpa` attention,
+**v0.7.0** adds batched generation (`generate_batch`) and a corpus inspection CLI, on top of v0.6.0's grouped-query attention (GQA), optional `sdpa` attention,
 document-aware packed training (no cross-document attention), four LR
 schedules, label smoothing, gradient checkpointing, the full architecture on
 the `fable-train` command line, typical-p and logit-bias sampling, a hardened
 OpenAI-compatible server (bearer auth, CORS, body cap, metrics, usage
 streaming), format-adherence eval metrics, and untied-head/GQA support in the
 Hugging Face export. Every default is unchanged, so the shipped 3.3M
-checkpoint still loads and behaves identically (212 tests).
+checkpoint still loads and behaves identically (218 tests).
 
 ## What's here
 
@@ -26,12 +26,13 @@ checkpoint still loads and behaves identically (212 tests).
 | Decoder-only transformer (RMSNorm/SwiGLU/RoPE/GQA/SDPA/untied head optional) | `fable_lm/model.py` |
 | Corpus builder, extra data dirs, document-aware packed windows | `fable_lm/data.py` |
 | Training loop (4 schedules, grad accumulation, bf16, grad checkpointing, packing, label smoothing) | `fable_lm/train.py` |
+| Batched generation + corpus inspection (`generate_batch`, `python -m fable_lm.data --stats`) | `fable_lm/generate.py`, `fable_lm/data.py` |
 | Chat CLI (temperature, top-p, top-k, min-p, typical-p, stop strings, `/save`/`/load`) | `fable_lm/chat.py` |
 | OpenAI-compatible local server (auth, CORS, SSE usage, metrics) | `fable_lm/serve.py` |
 | Evaluation (loss, ppl, token accuracy, diversity, format adherence) | `fable_lm/eval.py` → `EVAL.md` |
 | Synthetic Fable-style dialogues (training data) | `data/dialogues/` |
 | Shipped checkpoint (fp16, ~7.6 MB) | `models/fable-mini-final.pt` |
-| Tests (212: tokenizer, model, GQA/SDPA, packing, data, training, generation, chat, server, HF compat, scale ladder) | `tests/` |
+| Tests (218: tokenizer, model, GQA/SDPA, packing, data, training, generation, chat, server, HF compat, scale ladder) | `tests/` |
 | HF wrapper (config, modeling — self-contained remote code) | `hf_fable/` |
 | HF conversion scripts (weights, tokenizer, upload, Space) | `scripts/` |
 | HF-format model folder (Hub artifact) | `hf_model/` (weights gitignored) |
@@ -46,7 +47,7 @@ checkpoint still loads and behaves identically (212 tests).
 ```bash
 python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
 python -m pip install -e ".[hf,dev]"   # or: make setup
-python -m pytest tests/ -q             # 212 tests
+python -m pytest tests/ -q             # 218 tests
 ```
 
 Installing is optional (everything also runs as `python -m fable_lm.*` from the
@@ -100,6 +101,9 @@ python -m fable_lm.eval --checkpoint models/fable-mini-final.pt
 
 # generation-speed benchmark
 python -m fable_lm.bench --json
+
+# corpus quality report (documents, duplicates, tokens)
+python -m fable_lm.data --stats --tokenizer data/tokenizer.json
 
 # 30B scale-up automation: plan the whole ladder, train every rung that fits
 python -m fable_lm.scale --target 30b            # trains until the hardware ceiling

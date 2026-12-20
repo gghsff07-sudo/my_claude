@@ -2,7 +2,15 @@
 
 import pytest
 
-from fable_lm.data import is_dialogue, load_documents, split_docs, split_documents
+from fable_lm.data import (
+    corpus_stats,
+    dedupe_documents,
+    is_dialogue,
+    load_documents,
+    split_docs,
+    split_documents,
+)
+from fable_lm.tokenizer import ByteBPETokenizer
 
 
 def test_split_docs_matches_split_documents():
@@ -56,3 +64,29 @@ def test_load_documents_extra_dirs(tmp_path):
     # a typo in --data-dir must fail loudly, not silently train on less data
     with pytest.raises(FileNotFoundError):
         load_documents([tmp_path / "does-not-exist"])
+
+
+def test_dedupe_documents_keeps_first_occurrence():
+    docs = [("a.txt", "same"), ("b.txt", "same"), ("c.txt", "different")]
+    assert dedupe_documents(docs) == [("a.txt", "same"), ("c.txt", "different")]
+
+
+def test_corpus_stats_counts_and_duplicates():
+    docs = [("01_casual.txt", "hello world"), ("notes.md", "hello world"),
+            ("02_more.txt", "byte-level text")]
+    stats = corpus_stats(docs)
+    assert stats["documents"] == 3
+    assert stats["dialogue_documents"] == 2
+    assert stats["duplicate_texts"] == 1
+    assert stats["bytes"] == sum(len(t.encode()) for _, t in docs)
+    assert stats["longest_document_bytes"] == len("byte-level text".encode())
+    assert "tokens" not in stats
+
+
+def test_corpus_stats_with_tokenizer():
+    tok = ByteBPETokenizer()
+    docs = [("01_a.txt", "hello world"), ("02_b.txt", "hello world again")]
+    stats = corpus_stats(docs, tok)
+    assert stats["tokens"] == sum(len(tok.encode(t)) for _, t in docs)
+    assert stats["avg_tokens_per_document"] > 0
+    assert stats["longest_document_tokens"] == max(len(tok.encode(t)) for _, t in docs)

@@ -14,7 +14,9 @@ fable_lm.chat and the HF wrapper's model.generate() behave the same way.
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Iterator
+from dataclasses import dataclass
 
 import torch
 import torch.nn.functional as F
@@ -241,3 +243,87 @@ def extract_assistant_text(tokenizer, out_ids: list[int], stop: tuple[str, ...] 
     if "User:" in text:
         text = text.split("User:")[0]
     return text.strip()
+
+
+@dataclass
+class BatchGeneration:
+    """Result of generate_batch(): tokens (B, n) plus a finish reason per row.
+
+    Rows that stop on eos are padded with <|pad|> after the eos token.
+    """
+
+    tokens: torch.Tensor
+    finish_reason: list[str]
+
+
+@torch.no_grad()
+def generate_batch(
+    model: FableLM,
+    idx: torch.Tensor,
+    max_new_tokens: int,
+    temperature: float = 0.8,
+    top_p: float = 0.9,
+    top_k: int = 50,
+    repetition_penalty: float = 1.2,
+    eos_ids: tuple[int, ...] = (),
+    use_cache: bool = True,
+    min_p: float = 0.0,
+    typical_p: float = 0.0,
+    logit_bias: dict[int, float] | None = None,
+    pad_id: int | None = None,
+) -> BatchGeneration:
+    """Batched sampling for equal-length prompts (B, T).
+
+    Each row keeps its own repetition counts and stops independently on eos.
+    Greedy rows match single-sequence generate(); sampled rows share the global
+    RNG stream, so their draws are interleaved rather than identical to n
+    separate calls.
+    """
+    model.eval()
+    B, T = idx.shape
+    if T == 0:
+        raise ValueError("batch prompts must contain at least one token")
+    pad = SPECIAL_IDS["<|pad|>"] if pad_id is None else int(pad_id)
+    # finished rows still pass through the batched forward; keep the filler
+    # inside the embedding table (tiny test configs use vocab < 256)
+    feed_pad = pad if 0 <= pad < model.cfg.vocab_size else 0
+    eos_set = set(eos_ids) or {SPECIAL_IDS["<|eos|>"]}
+    ctx = model.cfg.context_len
+    idx = idx[:, -ctx:]
+    logits, cache = model.forward_with_cache(idx)
+    logits = logits[:, -1, :].float()  # (B, V)
+    seen = [Counter(row.tolist()) for row in idx]
+    finished = [False] * B
+    reasons = ["length"] * B
+    tokens: list[torch.Tensor] = []
+
+    for _ in range(max_new_tokens):
+        next_ids = torch.full((B, 1), feed_pad, dtype=torch.long, device=idx.device)
+        out_ids = torch.full((B, 1), pad, dtype=torch.long, device=idx.device)
+        for b in range(B):
+            if finished[b]:
+                continue
+            row = _apply_logit_bias(logits[b : b + 1], logit_bias)
+            if repetition_penalty != 1.0:
+                row = _apply_repetition_penalty(row, set(seen[b]), repetition_penalty)
+            token = _sample_next(row, temperature, top_k, top_p, min_p, typical_p)
+            next_ids[b] = token[0, 0]
+            out_ids[b] = token[0, 0]
+            seen[b][int(token[0, 0])] += 1
+            if int(token[0, 0]) in eos_set:
+                finished[b] = True
+                reasons[b] = "stop"
+        tokens.append(out_ids)
+        idx = torch.cat([idx, next_ids], dim=1)
+        if all(finished):
+            break
+        if cache.seq_len() + 1 > ctx:
+            logits, cache = model.forward_with_cache(idx[:, -ctx:])
+        else:
+            logits, cache = model.forward_with_cache(next_ids, cache)
+        logits = logits[:, -1, :].float()
+
+    out = torch.cat(tokens, dim=1) if tokens else torch.zeros(
+        (B, 0), dtype=torch.long, device=idx.device
+    )
+    return BatchGeneration(tokens=out, finish_reason=reasons)

@@ -51,6 +51,47 @@ def load_documents(extra_dirs: list[str | Path] | None = None) -> list[tuple[str
     return docs
 
 
+def dedupe_documents(docs: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """Drop later documents whose text is an exact duplicate of an earlier one.
+
+    Names are kept from the first occurrence. Duplicate text is a real risk
+    when --data-dir points at overlapping folders; training on copies silently
+    upweights them.
+    """
+    seen: set[str] = set()
+    out: list[tuple[str, str]] = []
+    for name, text in docs:
+        if text in seen:
+            continue
+        seen.add(text)
+        out.append((name, text))
+    return out
+
+
+def corpus_stats(docs: list[tuple[str, str]], tokenizer=None) -> dict:
+    """Cheap corpus quality report.
+
+    With a tokenizer it also reports total/average/longest token counts, which
+    is the number that actually determines the number of training windows.
+    """
+    texts = [t for _, t in docs]
+    stats: dict = {
+        "documents": len(docs),
+        "dialogue_documents": sum(1 for n, _ in docs if is_dialogue(n)),
+        "bytes": sum(len(t.encode("utf-8")) for t in texts),
+        "duplicate_texts": len(texts) - len(set(texts)),
+        "longest_document_bytes": max((len(t.encode("utf-8")) for t in texts), default=0),
+    }
+    if tokenizer is not None:
+        token_counts = [len(tokenizer.encode(t)) for t in texts]
+        stats.update({
+            "tokens": sum(token_counts),
+            "avg_tokens_per_document": round(sum(token_counts) / max(1, len(token_counts)), 1),
+            "longest_document_tokens": max(token_counts, default=0),
+        })
+    return stats
+
+
 def is_dialogue(name: str) -> bool:
     """True for the synthetic dialogue docs (data/dialogues/NN_*.txt)."""
     return name[:2].isdigit()
@@ -143,3 +184,39 @@ def build_packed_stream(
             segment = segment + [-1] * n_pad
         windows.append((window, segment))
     return windows
+
+
+def main() -> None:
+    """Corpus inspection CLI.
+
+    Usage:
+        python -m fable_lm.data --stats
+        python -m fable_lm.data --stats --data-dir ~/notes --tokenizer data/tokenizer.json
+        python -m fable_lm.data --stats --json
+    """
+    import argparse
+    import json
+
+    from fable_lm.tokenizer import ByteBPETokenizer
+
+    ap = argparse.ArgumentParser(description="Inspect the Fable corpus")
+    ap.add_argument("--stats", action="store_true", help="print corpus statistics")
+    ap.add_argument("--data-dir", action="append", default=None, metavar="DIR",
+                    help="extra corpus directory of *.txt/*.md (repeatable)")
+    ap.add_argument("--tokenizer", type=str, default="",
+                    help="tokenizer path; adds token counts to the stats")
+    ap.add_argument("--json", action="store_true", help="emit JSON instead of text")
+    args = ap.parse_args()
+
+    docs = load_documents(args.data_dir or None)
+    tokenizer = ByteBPETokenizer.load(args.tokenizer) if args.tokenizer else None
+    stats = corpus_stats(docs, tokenizer)
+    if args.json:
+        print(json.dumps(stats, indent=2))
+    else:
+        for key, value in stats.items():
+            print(f"{key}: {value:,}" if isinstance(value, int) else f"{key}: {value}")
+
+
+if __name__ == "__main__":
+    main()

@@ -102,3 +102,12 @@ token's permissions were later updated on GitHub's side; pushes now work.
       shipped model (val 5.0893, acc 0.171, adherence 1.00)
 - [x] HF: untied head + GQA export support, artifact rebuilt, parity 0.0
 - [x] 65 new tests (212 total), ruff clean; shipped checkpoint unchanged
+
+## v0.7.0 (2026-12-21) — batched generation + corpus inspection
+
+- [x] Re-audit of v0.6.0: no correctness regression; gaps were batched
+      generation and corpus quality visibility — AUDIT-v0.7.0.md
+- [x] generate_batch(): equal-length prompts, independent eos, exact greedy
+      parity with generate(), pad filler kept inside tiny vocabularies
+- [x] dedupe_documents() + corpus_stats() + `python -m fable_lm.data --stats`
+- [x] 6 new tests (218 total), ruff clean; checkpoint and eval unchanged
